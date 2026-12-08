@@ -120,10 +120,10 @@ cleared value of each record is still written in one place.
 
 ## Local development
 
-Dependencies follow their `branch/dev` refs until their mach 7 releases and
-are realized as committed gitlinks under `dep/`, so `mach dep pull` checks out
+Dependencies are pinned to release versions in `mach.toml` and realized as
+committed gitlinks under `dep/`, so `mach dep pull` checks out
 the pinned commit and `mach dep update` moves the pin. `test/interop` and
-`test/fuzz` declare std, crypto and pki at the same refs themselves, since
+`test/fuzz` declare std, crypto and pki at the same versions themselves, since
 those trees are not committed and hold no pins of their own. A
 constant-time function switches the processor's timing mode (PSTATE.DIT on
 aarch64) on entry and off on return where the processor has one, so the
