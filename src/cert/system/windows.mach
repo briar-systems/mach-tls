@@ -1,0 +1,68 @@
+# a windows system certificate store, read through crypt32
+
+use crypto.contracts;
+use std.allocator;
+use std.collections.slice.Slice;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use tls.cert.bundle;
+
+# the leading fields of crypt32's CERT_CONTEXT
+rec CertContext {
+    encoding: u32;
+    encoded:  *u8;
+    size:     u32;
+    info:     ptr;
+    store:    ptr;
+}
+
+val X509_ASN_ENCODING: u32   = 1;
+val NAME_CAPACITY:     usize = 64;
+
+#[library("crypt32")]
+ext fun CertOpenSystemStoreW(provider: usize, name: *u16) ptr;
+#[library("crypt32")]
+ext fun CertEnumCertificatesInStore(store: ptr, previous: *CertContext) *CertContext;
+#[library("crypt32")]
+ext fun CertCloseStore(store: ptr, flags: u32) i32;
+
+# loads every X.509 certificate in the store `name`, an ASCII name such as
+# ROOT, as anchors. MISSING when the store cannot be opened
+pub fun load(a: *allocator.Allocator, name: str, output: *bundle.Loaded) bundle.Status {
+    var wide: [NAME_CAPACITY]u16;
+    var n:    usize = 0;
+    for (name[n] != 0) {
+        if (n + 1 == NAME_CAPACITY) { ret bundle.INVALID; }
+        wide[n] = name[n]::u16;
+        n       = n + 1;
+    }
+    wide[n] = 0;
+    val opened: ptr = CertOpenSystemStoreW(0, ?wide[0]);
+    if (opened == nil) { ret bundle.MISSING; }
+    fin { CertCloseStore(opened, 0); }
+    var der:     Vector[u8]    = vector.init[u8](a);
+    var lengths: Vector[usize] = vector.init[usize](a);
+    fin {
+        vector.dnit[u8](?der);
+        vector.dnit[usize](?lengths);
+    }
+    # the enumeration releases each context as it passes it, and the last when it ends
+    var context: *CertContext = CertEnumCertificatesInStore(opened, nil);
+    for (context != nil) {
+        if ((context.encoding & X509_ASN_ENCODING) != 0 && context.encoded != nil) {
+            val res_bytes: res[usize, allocator.Error] = vector.extend[u8](?der, Slice[u8]{data: context.encoded, size: context.size::usize});
+            val res_len:   res[usize, allocator.Error] = vector.push[usize](?lengths, context.size::usize);
+            if ((sel res_bytes.err) || (sel res_len.err)) {
+                CertEnumCertificatesInStore(opened, context);
+                ret bundle.STORAGE;
+            }
+        }
+        context = CertEnumCertificatesInStore(opened, context);
+    }
+    val bytes: Slice[u8]    = vector.items[u8](?der);
+    val sizes: Slice[usize] = vector.items[usize](?lengths);
+    ret bundle.from_der(a, contracts.Bytes{data: bytes.data, len: bytes.size}, sizes.data, sizes.size, output);
+}

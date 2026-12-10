@@ -230,6 +230,26 @@ fun duplicate(anchors: *cert.Certificate, count: usize,
     ret false;
 }
 
+# not a reason a block is skipped: the anchor set is full
+val FULL: Reason = 0xff;
+
+# makes `der` the next anchor after `found`, borrowing it, or names why it is
+# skipped. parsed as an anchor, not a chain member: a root is trusted because
+# it was configured, so a self-signature this build cannot verify does not
+# disqualify it
+fun admitted(der: contracts.Bytes, anchors: *cert.Certificate, found: *usize,
+    detail: *contracts.Error) Reason {
+    var parsed: x509.Certificate;
+    @detail = x509.parse_trust_anchor(der, ?parsed);
+    if (@detail == contracts.UNSUPPORTED) { ret UNSUPPORTED; }
+    if (@detail != contracts.OK)          { ret MALFORMED_CERTIFICATE; }
+    if (duplicate(anchors, @found, der))  { ret DUPLICATE; }
+    if (@found == MAX_ANCHORS)            { ret FULL; }
+    anchors[@found] = cert.Certificate{der: der.data, der_len: der.len};
+    @found          = @found + 1;
+    ret 0;
+}
+
 # reads every block of input into storage. the anchors borrow storage.der,
 # which must stay stable for the life of the trust store. on OK and on
 # NO_ANCHORS the output also lists every skipped block, in bundle order
@@ -272,24 +292,9 @@ pub fun parse(input: contracts.Bytes, storage: Storage,
                 capacity: storage.der.capacity - written}, ?decoded);
             if (detail != contracts.OK) { reason = MALFORMED_PEM; }
             or {
-                # parsed as an anchor, not a chain member: a root is trusted
-                # because it was configured, so a self-signature this build
-                # cannot verify does not disqualify it
-                var parsed: x509.Certificate;
-                detail = x509.parse_trust_anchor(decoded.der, ?parsed);
-                if (detail == contracts.UNSUPPORTED) { reason = UNSUPPORTED; }
-                or (detail != contracts.OK)          { reason = MALFORMED_CERTIFICATE; }
-                or (duplicate(storage.anchors, found, decoded.der)) {
-                    reason = DUPLICATE;
-                }
-                or {
-                    if (found == MAX_ANCHORS) { ret TOO_LARGE; }
-                    storage.anchors[found] = cert.Certificate{
-                        der: decoded.der.data, der_len: decoded.der.len
-                    };
-                    written = written + decoded.der.len;
-                    found   = found + 1;
-                }
+                reason = admitted(decoded.der, storage.anchors, ?found, ?detail);
+                if (reason == FULL) { ret TOO_LARGE; }
+                if (reason == 0)    { written = written + decoded.der.len; }
             }
         }
         if (reason != 0) {
@@ -436,6 +441,75 @@ pub fun load(a: *allocator.Allocator, path: str, output: *Loaded) Status {
     allocator.deallocate[u8](a, text, length);
     if (status != OK && status != NO_ANCHORS) { release(a, output); }
     ret status;
+}
+
+# loads `count` DER certificates, the `lengths[i]` bytes of each laid end to
+# end in `der`, as `load` loads a bundle: each becomes an anchor or a skip
+# whose offset and length are its bytes in `der`. the anchors are copied, so
+# `der` may go once this returns
+pub fun from_der(a: *allocator.Allocator, der: contracts.Bytes, lengths: *usize,
+    count: usize, output: *Loaded) Status {
+    if (output == nil) { ret INVALID; }
+    empty(output);
+    if (a == nil || (count != 0 && (lengths == nil || der.data == nil))) { ret INVALID; }
+    if (count > MAX_BLOCKS || der.len > MAX_BYTES)                       { ret TOO_LARGE; }
+    var total: usize = 0;
+    var i:     usize = 0;
+    for (i < count) {
+        if (lengths[i] > der.len - total) { ret INVALID; }
+        total = total + lengths[i];
+        i     = i + 1;
+    }
+    if (count == 0) { ret NO_ANCHORS; }
+    val copied:  res[*u8, allocator.Error]               = allocator.allocate[u8](a, total);
+    val anchors: res[*cert.Certificate, allocator.Error] = allocator.allocate[cert.Certificate](a, capped(count));
+    val skips:   res[*Skip, allocator.Error]             = allocator.allocate[Skip](a, count);
+    if (sel copied.ok) {
+        output.der      = copied.ok;
+        output.der_size = total;
+    }
+    if (sel anchors.ok) {
+        output.anchors      = anchors.ok;
+        output.anchor_count = capped(count);
+    }
+    if (sel skips.ok) {
+        output.skips      = skips.ok;
+        output.skip_count = count;
+    }
+    if ((sel copied.err) || (sel anchors.err) || (sel skips.err)) {
+        release(a, output);
+        ret STORAGE;
+    }
+    var found:   usize = 0;
+    var skipped: usize = 0;
+    var at:      usize = 0;
+    i = 0;
+    for (i < count) {
+        val length: usize = lengths[i];
+        var j:      usize = 0;
+        for (j < length) {
+            output.der[at + j] = der.data[at + j];
+            j                  = j + 1;
+        }
+        var detail: contracts.Error = contracts.OK;
+        val reason: Reason          = admitted(contracts.Bytes{data: ?output.der[at], len: length}, output.anchors, ?found, ?detail);
+        if (reason == FULL) {
+            release(a, output);
+            ret TOO_LARGE;
+        }
+        if (reason != 0) {
+            output.skips[skipped] = Skip{index: i, offset: at, length: length, reason: reason, detail: detail};
+            skipped               = skipped + 1;
+        }
+        at = at + length;
+        i  = i + 1;
+    }
+    output.bundle.blocks  = count;
+    output.bundle.skipped = skipped;
+    if (skipped != 0) { output.bundle.skips = output.skips; }
+    if (found == 0)   { ret NO_ANCHORS; }
+    output.bundle.store = cert.TrustStore{anchors: output.anchors, len: found};
+    ret OK;
 }
 
 pub fun release(a: *allocator.Allocator, loaded: *Loaded) {
@@ -619,5 +693,56 @@ test cert_bundle__a_path_that_is_not_a_bundle_is_refused {
         load(?a, "test/fixtures/bundles", ?loaded) != UNREADABLE ||
         load(?a, "", ?loaded) != INVALID || load(nil, "x", ?loaded) != INVALID ||
         loaded.der != nil || loaded.skips != nil) { ret 2; }
+    ret 0;
+}
+
+test cert_bundle__der_certificates_follow_a_bundles_rules {
+    var a:    allocator.Allocator;
+    val made: err[allocator.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+    # the root, the root again, an ed448 root this build cannot use, then bytes
+    # that are no certificate
+    var der:     [2048]u8;
+    var lengths: [4]usize;
+    var at:      usize = 0;
+    var decoded: pem.Block;
+    var text:    [1024]u8;
+    val r:       usize = put(?text[0], 0, ROOT);
+    if (pem.decode(contracts.Bytes{data: ?text[0], len: r},
+        contracts.Buffer{data: ?der[0], capacity: 2048}, ?decoded) != contracts.OK) { ret 2; }
+    lengths[0] = decoded.der.len;
+    at         = decoded.der.len;
+    var i: usize = 0;
+    for (i < lengths[0]) {
+        der[at + i] = der[i];
+        i           = i + 1;
+    }
+    lengths[1] = lengths[0];
+    at         = at + lengths[1];
+    val e: usize = put(?text[0], 0, ED448_ROOT);
+    if (pem.decode(contracts.Bytes{data: ?text[0], len: e},
+        contracts.Buffer{data: ?der[at], capacity: 2048 - at}, ?decoded) != contracts.OK) { ret 3; }
+    lengths[2]  = decoded.der.len;
+    at          = at + lengths[2];
+    der[at]     = 0x30;
+    der[at + 1] = 0x01;
+    der[at + 2] = 0x00;
+    lengths[3]  = 3;
+    at          = at + 3;
+    var loaded: Loaded;
+    if (from_der(?a, contracts.Bytes{data: ?der[0], len: at}, ?lengths[0], 4, ?loaded) != OK) { ret 4; }
+    if (loaded.bundle.blocks != 4 || loaded.bundle.store.len != 1 || loaded.bundle.skipped != 3 ||
+        loaded.bundle.store.anchors[0].der_len != 420 || !consistent(?loaded.bundle)) { ret 5; }
+    if (!skip_is(?loaded.bundle, 0, 1, DUPLICATE) || loaded.skips[0].offset != lengths[0] ||
+        !skip_is(?loaded.bundle, 1, 2, UNSUPPORTED) ||
+        !skip_is(?loaded.bundle, 2, 3, MALFORMED_CERTIFICATE) || loaded.skips[2].length != 3) { ret 6; }
+    # the anchors are copies, so the caller's bytes may go
+    der[0] = 0;
+    if (!consistent(?loaded.bundle)) { ret 7; }
+    release(?a, ?loaded);
+    if (from_der(?a, contracts.Bytes{data: ?der[at - 3], len: 3}, ?lengths[3], 1, ?loaded) != NO_ANCHORS ||
+        loaded.bundle.skipped != 1) { ret 8; }
+    release(?a, ?loaded);
+    if (from_der(?a, contracts.Bytes{data: ?der[0], len: 2}, ?lengths[0], 1, ?loaded) != INVALID) { ret 9; }
     ret 0;
 }

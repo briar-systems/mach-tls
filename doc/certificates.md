@@ -29,6 +29,18 @@ P-384 is verification-only. The package does not load a P-384 private key, selec
 
 Every block becomes an anchor or a `Skip` naming its index, byte range, reason and the underlying error. The reasons are `MALFORMED_PEM` (framing or base64 the PEM codec refuses, or a block that never closes), `NOT_A_CERTIFICATE`, `MALFORMED_CERTIFICATE` (the X.509 parser refuses it), `UNSUPPORTED` (a key or form this build cannot represent), and `DUPLICATE`. Anchors are parsed with `parse_trust_anchor`. A bundle with no usable anchor returns `NO_ANCHORS` with its skips. A bundle over `MAX_BYTES` (1 MiB), `MAX_BLOCKS` (1,024 blocks), or `MAX_ANCHORS` (the client's `MAX_TRUST_ANCHORS`) is refused whole with `TOO_LARGE`, never truncated.
 
+`from_der` loads DER certificates laid end to end, as a system store hands them out, under the same rules: each becomes an anchor or a `Skip` whose offset and length are its bytes, and the anchors are copied, so the input may go once it returns.
+
+## The host's trust anchors
+
+`tls.cert.system.anchors(a, out)` loads the host's trust anchors into a `bundle.Loaded`, which `bundle.release` returns. `SOURCES` lists where each OS keeps them, as data, and they are tried in order:
+
+- **Windows:** the `ROOT` system certificate store, read through crypt32.
+- **macOS:** `/etc/ssl/cert.pem`, which the OS ships.
+- **Linux and every other host:** the first bundle present among `/etc/ssl/certs/ca-certificates.crt` (Debian and its derivatives), `/etc/pki/tls/certs/ca-bundle.crt` (Fedora and RHEL), `/etc/ssl/ca-bundle.pem` (openSUSE), `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/ssl/cert.pem` (Alpine and the BSDs) and `/usr/local/etc/ssl/cert.pem`.
+
+A source that is absent is passed over. One that is present but cannot be read or holds no usable anchor is returned as it is, never passed over, since a quietly different anchor set is a trust decision nobody made. `MISSING` means no source was present. `SSL_CERT_FILE`, when set and not empty, names a PEM bundle that replaces every source on every OS, and one that is absent is `MISSING`.
+
 ## Generation ownership
 
 A `Generation` and every identity, certificate byte array, trust anchor array, and private key reachable from it must have stable storage from `initialize` until `clear` succeeds. The caller must not copy a generation or mutate any reachable data after initialization.
