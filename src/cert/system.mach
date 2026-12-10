@@ -40,7 +40,7 @@ $or ($mach.build.sys == $mach.sys.darwin) {
     pub val SOURCE_COUNT: usize     = 1;
     pub val SOURCES:      [1]Source = [1]Source{Source{kind: FILE, name: "/etc/ssl/cert.pem"}};
 }
-$or {
+$or ($mach.build.sys == $mach.sys.linux) {
     # debian and its derivatives, fedora and rhel, opensuse, the rhel extracted
     # form, alpine and the bsds, and a local openssl's
     pub val SOURCE_COUNT: usize     = 6;
@@ -52,6 +52,11 @@ $or {
         Source{kind: FILE, name: "/etc/ssl/cert.pem"},
         Source{kind: FILE, name: "/usr/local/etc/ssl/cert.pem"},
     };
+}
+$or {
+    # a host with no known anchor location names its bundle in SSL_CERT_FILE
+    pub val SOURCE_COUNT: usize     = 0;
+    pub val SOURCES:      [0]Source = [0]Source{};
 }
 
 val PATH_CAPACITY: usize = 4096;
