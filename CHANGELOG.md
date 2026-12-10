@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-10
+
 ### Added
 
 - `cert.system.anchors` loads the host's trust anchors: the Windows `ROOT` store through crypt32, `/etc/ssl/cert.pem` on macOS, or the first bundle present among the usual Linux distribution paths. `SSL_CERT_FILE` names a bundle that replaces them on every OS. Each OS's sources are a data table, `SOURCES`. The library now imports `crypt32.dll` on Windows, where it is referenced (#177).
