@@ -6,7 +6,7 @@
 
 ### Added
 
-- `cert.system.anchors` loads the host's trust anchors: the Windows `ROOT` store through crypt32, `/etc/ssl/cert.pem` on macOS, or the first bundle present among the usual Linux distribution paths. `SSL_CERT_FILE` names a bundle that replaces them on every OS. Each OS's sources are a data table, `SOURCES`. The library now imports `crypt32.dll` on Windows, where it is referenced (#177).
+- `cert.system.anchors` loads the host's trust anchors: the Windows `ROOT` store through crypt32, `/etc/ssl/cert.pem` on macOS, or the first bundle present among the usual Linux distribution paths. Any other host has no listed source and reads only `SSL_CERT_FILE`. `SSL_CERT_FILE` names a bundle that replaces them on every OS. Each OS's sources are a data table, `SOURCES`. The library now imports `crypt32.dll` on Windows, where it is referenced (#177).
 - `cert.bundle.from_der` loads DER certificates under a PEM bundle's skip and duplicate rules (#177).
 
 ## [0.18.1] - 2026-11-24
