@@ -1,0 +1,106 @@
+# the host's trust anchors, from wherever its OS keeps them
+#
+# `SOURCES` lists where each OS keeps them, tried in order: a PEM bundle file,
+# or a system certificate store. the first source present is the host's, and
+# one present but unreadable is refused rather than passed over, since a
+# quietly different anchor set is a trust decision nobody made.
+# `SSL_CERT_FILE`, when set, names a PEM bundle that replaces every source
+
+use std.allocator;
+use std.process.env;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use tls.cert.bundle;
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    use store: tls.cert.system.windows;
+}
+$or {
+    use store: tls.cert.system.storeless;
+}
+
+pub def Kind: u8;
+# a PEM bundle at the path `name`
+pub val FILE: Kind = 1;
+# the system certificate store `name`
+pub val STORE: Kind = 2;
+
+pub rec Source {
+    kind: Kind;
+    name: str;
+}
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    pub val SOURCE_COUNT: usize     = 1;
+    pub val SOURCES:      [1]Source = [1]Source{Source{kind: STORE, name: "ROOT"}};
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    pub val SOURCE_COUNT: usize     = 1;
+    pub val SOURCES:      [1]Source = [1]Source{Source{kind: FILE, name: "/etc/ssl/cert.pem"}};
+}
+$or {
+    # debian and its derivatives, fedora and rhel, opensuse, the rhel extracted
+    # form, alpine and the bsds, and a local openssl's
+    pub val SOURCE_COUNT: usize     = 6;
+    pub val SOURCES:      [6]Source = [6]Source{
+        Source{kind: FILE, name: "/etc/ssl/certs/ca-certificates.crt"},
+        Source{kind: FILE, name: "/etc/pki/tls/certs/ca-bundle.crt"},
+        Source{kind: FILE, name: "/etc/ssl/ca-bundle.pem"},
+        Source{kind: FILE, name: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"},
+        Source{kind: FILE, name: "/etc/ssl/cert.pem"},
+        Source{kind: FILE, name: "/usr/local/etc/ssl/cert.pem"},
+    };
+}
+
+val PATH_CAPACITY: usize = 4096;
+
+# loads the host's anchors into output as `bundle.load` does, released with
+# `bundle.release`. MISSING when no source is present
+pub fun anchors(a: *allocator.Allocator, output: *bundle.Loaded) bundle.Status {
+    if (output == nil) { ret bundle.INVALID; }
+    bundle.empty(output);
+    if (a == nil) { ret bundle.INVALID; }
+    var named:   [PATH_CAPACITY]u8;
+    val res_set: res[opt[usize], env.EnvError] = env.get("SSL_CERT_FILE", ?named[0], PATH_CAPACITY);
+    if (sel res_set.err) { ret bundle.UNREADABLE; }
+    val opt_set: opt[usize] = res_set.ok;
+    if (sel opt_set.some) {
+        if (opt_set.some >= PATH_CAPACITY) { ret bundle.TOO_LARGE; }
+        if (opt_set.some > 0) {
+            named[opt_set.some] = 0;
+            ret bundle.load(a, (?named[0])::str, output);
+        }
+    }
+    var i: usize = 0;
+    for (i < SOURCE_COUNT) {
+        val source: Source        = SOURCES[i];
+        var status: bundle.Status = bundle.MISSING;
+        if (source.kind == FILE)      { status = bundle.load(a, source.name, output); }
+        or                            { status = store.load(a, source.name, output); }
+        if (status != bundle.MISSING) { ret status; }
+        i = i + 1;
+    }
+    ret bundle.MISSING;
+}
+
+#[testing]
+use std.allocator.page;
+#[testing]
+use std.types.error.err;
+
+# a linux host keeps its anchors in one of the listed bundles, or names one
+test cert_system__loads_this_hosts_anchors {
+    $if ($mach.build.sys != $mach.sys.linux) { ret 77; }
+    var a:    allocator.Allocator;
+    val made: err[allocator.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+    var loaded: bundle.Loaded;
+    val status: bundle.Status = anchors(?a, ?loaded);
+    if (status == bundle.MISSING)                            { ret 77; }
+    if (status != bundle.OK || loaded.bundle.store.len == 0) { ret 2; }
+    bundle.release(?a, ?loaded);
+    if (anchors(nil, ?loaded) != bundle.INVALID) { ret 3; }
+    ret 0;
+}

@@ -1,0 +1,9 @@
+# a host with no system certificate store: no store is present
+
+use std.allocator;
+use std.types.string.str;
+use tls.cert.bundle;
+
+pub fun load(a: *allocator.Allocator, name: str, output: *bundle.Loaded) bundle.Status {
+    ret bundle.MISSING;
+}

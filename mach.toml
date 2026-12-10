@@ -54,8 +54,18 @@ export = true
 entry = "lib/tls.mach"
 out = "{project.work}/lib/libtls{artifact.suffix}"
 targets = ["*"]
-link = []
+link = ["crypt32"]
 need = []
+
+# the windows certificate store, loaded only where the image imports from it
+[link.crypt32]
+source = "system"
+include = "referenced"
+name = "crypt32.dll"
+sys = ["windows"]
+arch = ["*"]
+abi = ["*"]
+export = true
 
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
@@ -79,5 +89,5 @@ kind = "static"
 entry = "lib/tests.mach"
 out = "{project.work}/lib/libtests{artifact.suffix}"
 targets = ["*"]
-link = []
+link = ["crypt32"]
 need = []

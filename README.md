@@ -17,6 +17,7 @@ X.509 parsing, loading, and certification path validation from `mach-pki`
 - `tls.tls12.established` holds what an established TLS 1.2 connection keeps.
 - `tls.config` defines bounded client and server configuration.
 - `tls.cert.bundle` loads trust anchors from a PEM CA bundle, reporting every certificate it skips.
+- `tls.cert.system` loads the host's trust anchors: the Windows ROOT store, macOS's `/etc/ssl/cert.pem`, or a Linux distribution's bundle, or the bundle `SSL_CERT_FILE` names.
 - `tls.cert.credentials` selects and safely rotates immutable credential generations, and parses RFC 8737 TLS-ALPN-01 challenge certificates.
 - `tls.engine` defines the role-independent handshake engine contract.
 - `tls.transport` provides completion-based TLS operation ownership and ordered-byte adapters.
