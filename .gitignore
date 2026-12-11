@@ -5,3 +5,4 @@ test/*/out/
 *~
 .mach-seed/
 .mach-txn-lock
+/dep/

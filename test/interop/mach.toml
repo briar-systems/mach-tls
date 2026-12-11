@@ -1,7 +1,7 @@
 [project]
 id = "interop"
 version = "0.0.0"
-mach = ">=7.17.0, <9"
+mach = "^8"
 src = "src"
 work = "out/{target.name}/{profile.name}"
 
@@ -73,16 +73,22 @@ need = []
 [dep.tls]
 path = "../.."
 
-# std, crypto and pki are declared here at the refs the root names, since this
-# tree is not committed and holds no pins of its own
+# std, crypto, pki and encoding are pinned here because a path dependency
+# carries no pins for them
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
 version = "^10.0.0"
+pin = "19a63c781619113790b2cf3e6ac99571dec6c2d1"
 
 [dep.crypto]
 git = "https://github.com/briar-systems/mach-crypto"
 version = "^0.30.0"
+pin = "3a48a17714047694d9075bc6ad79c2ade2137e10"
 
 [dep.pki]
 git = "https://github.com/briar-systems/mach-pki"
 version = "^0.5.0"
+pin = "00aa1ce6594b9d8c4cc835d1e956403d955f4c19"
+
+[dep.encoding]
+pin = "ebaad02fe4acf857f0545ab114e84e4a0bef9e0d"

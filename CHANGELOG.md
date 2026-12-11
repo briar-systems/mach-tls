@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-11
+
+### Changed
+
+- The compiler range is `^8`, and dependencies are pinned in `mach.toml` (mach#5311).
+
 ### Fixed
 
 - A trust store holds every anchor its source holds. It was capped at 256 anchors, a bundle at 1 MiB and 1024 blocks, so a Windows ROOT store, which holds more than 256 certificates, failed to load with `TOO_LARGE`, and no https peer could be verified on Windows. `load`, `from_der` and `parse` size the store from what they measure. `client.MAX_TRUST_ANCHORS`, `bundle.MAX_ANCHORS`, `bundle.MAX_BLOCKS` and `bundle.MAX_BYTES` are removed, along with the client's check of the store's length (#181).
