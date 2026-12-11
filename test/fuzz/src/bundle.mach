@@ -11,12 +11,14 @@ use tls.cert.bundle;
 
 use fuzz.verdict;
 
-# the lane's largest input bounds the der it can decode to
-val DER_CAPACITY: usize = 16384;
+# the lane's largest input bounds the der it can decode to, and the blocks
+# it holds, each at least the 16 bytes of its opening line
+val DER_CAPACITY:   usize = 16384;
+val BLOCK_CAPACITY: usize = DER_CAPACITY / 16;
 
 var der:     [DER_CAPACITY]u8;
-var anchors: [bundle.MAX_ANCHORS]cert.Certificate;
-var skips:   [bundle.MAX_BLOCKS]bundle.Skip;
+var anchors: [BLOCK_CAPACITY]cert.Certificate;
+var skips:   [BLOCK_CAPACITY]bundle.Skip;
 
 fun same(first: cert.Certificate, second: cert.Certificate) bool {
     if (first.der_len != second.der_len) { ret false; }
@@ -31,8 +33,7 @@ fun same(first: cert.Certificate, second: cert.Certificate) bool {
 # every block is an anchor or a skip, skips are in bundle order inside the
 # input, and every anchor is a distinct trust anchor inside the der storage
 fun accounted(value: *bundle.Bundle, data: *u8, len: usize, reasons: *u64) bool {
-    if (value.store.len + value.skipped != value.blocks ||
-        value.store.len > bundle.MAX_ANCHORS) { ret false; }
+    if (value.store.len + value.skipped != value.blocks) { ret false; }
     var i:   usize = 0;
     var end: usize = 0;
     for (i < value.skipped) {
@@ -71,8 +72,8 @@ pub fun answer(data: *u8, len: usize) verdict.Verdict {
     var value:  bundle.Bundle;
     val status: bundle.Status = bundle.parse(contracts.Bytes{data: data, len: len},
         bundle.Storage{der: contracts.Buffer{data: ?der[0], capacity: DER_CAPACITY},
-        anchors: ?anchors[0], anchor_capacity: bundle.MAX_ANCHORS,
-        skips:   ?skips[0], skip_capacity: bundle.MAX_BLOCKS}, ?value);
+        anchors: ?anchors[0], anchor_capacity: BLOCK_CAPACITY,
+        skips:   ?skips[0], skip_capacity: BLOCK_CAPACITY}, ?value);
     # measure is the storage contract, so it must refuse what parse refuses
     if (measured != bundle.OK) {
         if (status != measured) {
@@ -84,9 +85,6 @@ pub fun answer(data: *u8, len: usize) verdict.Verdict {
         ret verdict.violated("bundle: measure asked for more than the input can decode to");
     }
     if (status != bundle.OK && status != bundle.NO_ANCHORS) {
-        if (status == bundle.TOO_LARGE && required.certificates > bundle.MAX_ANCHORS) {
-            ret verdict.answered(verdict.mix(2::u64 << 40, status::u64));
-        }
         ret verdict.violated("bundle: storage measure sized was refused");
     }
     var reasons: u64 = 0;

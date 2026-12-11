@@ -78,7 +78,6 @@ pub val RESTART_VERSION_NEGOTIATION: u8 = 2;
 
 pub val MAX_KEY_SHARE:             usize = 65;
 pub val MAX_PUBLIC_KEY:            usize = 512;
-pub val MAX_TRUST_ANCHORS:         usize = 256;
 pub val MAX_SIGNATURE:             usize = 512;
 pub val MAX_SIGNED_CONTEXT:        usize = 64 + 34 + 1 + 48;
 pub val QUIC_TRANSPORT_PARAMETERS: u16   = 0x0039;
@@ -812,8 +811,7 @@ fun config_valid(value: *config.ClientConfig,
         value.server_name.data == nil ||
         value.server_name.len == 0 || value.server_name.len > 253 ||
         value.trust == nil || value.trust.anchors == nil ||
-        value.trust.len == 0 ||
-        value.trust.len > MAX_TRUST_ANCHORS || value.alpn == nil ||
+        value.trust.len == 0 || value.alpn == nil ||
         value.alpn_len == 0 || value.alpn_len > 255 ||
         value.versions == nil || value.version_len != 1 ||
         value.suites == nil || value.suite_len == 0 || value.groups == nil ||
