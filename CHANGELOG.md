@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-11
+
+### Changed
+
+- The compiler range admits mach 8: `mach = ">=7.17.0, <9"`, and dependencies move to releases that admit it.
+
 ## [0.19.0] - 2026-12-10
 
 ### Added
