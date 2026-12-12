@@ -1415,7 +1415,7 @@ test stream__cancelling_an_operation_parked_for_memory_settles_it_as_cancelled {
 # a source that settles cancellation later, the way a native backend does, so a
 # test can publish the transfer a cancelled request finished first
 #[testing]
-fun pending_dispatch(context: ptr, native_context: usize, events: u32, status: i64, flags: u64) bool {
+fun pending_dispatch(context: ptr, native_context: u64, events: u32, status: i64, flags: u64) bool {
     ret false;
 }
 
