@@ -1,6 +1,6 @@
 [project]
 id = "tls"
-version = "0.19.2"
+version = "0.19.3"
 mach = "^8"
 src = "src"
 work = "out/{target.name}/{profile.name}"
