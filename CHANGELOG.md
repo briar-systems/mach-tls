@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- linux-riscv32 is a declared target. The client's test-only stack scratch held a 64-bit pattern in `usize` words, and the test transport's pending dispatch took its native context as `usize` where std's `DispatchFun` states `u64`, so neither built where `usize` is 32 bits (#184).
+
 ## [0.19.2] - 2026-12-11
 
 ### Changed
