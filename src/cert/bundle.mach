@@ -16,6 +16,7 @@ use std.allocator;
 use std.allocator.page;
 use fs:       std.filesystem;
 use io_error: std.io.error;
+use std.io.stream;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -317,17 +318,17 @@ fun read_file(a: *allocator.Allocator, path: str, data: **u8,
     length: *usize) Status {
     @data   = nil;
     @length = 0;
-    val opened: res[fs.File, io_error.Error] = fs.open(path::Path);
+    val opened: res[stream.File, io_error.Error] = fs.open(path::Path);
     if (sel opened.err) { ret open_status(opened.err); }
-    var handle: fs.File                          = opened.ok;
+    var handle: stream.File                      = opened.ok;
     val stat:   res[fs.Metadata, io_error.Error] = fs.stat_of(handle);
     if (sel stat.err) {
-        fs.close(?handle);
+        stream.close(?handle);
         ret UNREADABLE;
     }
     var metadata: fs.Metadata = stat.ok;
     if (!fs.meta_is_file(?metadata)) {
-        fs.close(?handle);
+        stream.close(?handle);
         ret UNREADABLE;
     }
     val size:   usize = metadata.size;
@@ -335,7 +336,7 @@ fun read_file(a: *allocator.Allocator, path: str, data: **u8,
     if (size != 0) {
         val allocated: res[*u8, allocator.Error] = allocator.allocate[u8](a, size);
         if (sel allocated.err) {
-            fs.close(?handle);
+            stream.close(?handle);
             ret STORAGE;
         }
         memory = allocated.ok;
@@ -350,7 +351,7 @@ fun read_file(a: *allocator.Allocator, path: str, data: **u8,
             target = ?memory[total];
             want   = size - total;
         }
-        val read: res[usize, io_error.Error] = fs.read(handle, target, want);
+        val read: res[usize, io_error.Error] = stream.read(handle, target, want);
         if (sel read.err) {
             if (!io_error.retryable(read.err)) { status = UNREADABLE; }
             cnt;
@@ -364,7 +365,7 @@ fun read_file(a: *allocator.Allocator, path: str, data: **u8,
         if (total == size) { status = UNREADABLE; }
         total = total + count;
     }
-    fs.close(?handle);
+    stream.close(?handle);
     if (status != OK) {
         allocator.deallocate[u8](a, memory, size);
         ret status;
