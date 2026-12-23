@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-23
+
+### Added
+
+- `tls.secret_copy` moves bytes between public and secret memory in blocks: `conceal` and `reveal` (#189).
+
+### Changed
+
+- A record's payload moves between public and secret memory 16 bytes at a time where the target allows it, and an operation's own ranges are checked against the pinned transport once, when it begins (#189).
+
 ## [0.20.0] - 2026-12-22
 
 ### Changed
