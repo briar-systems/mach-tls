@@ -323,7 +323,7 @@ pub fun make_tcp(
     adapter.driver            = driver;
     adapter.stream            = stream;
     adapter.close_mode        = close_mode;
-    transport.runtime         = driver.runtime;
+    transport.runtime         = driver.core.runtime;
     transport.context         = adapter::ptr;
     transport.context_size    = $size_of(TcpAdapter);
     transport.aliases_state   = tcp_aliases_state;

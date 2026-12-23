@@ -93,7 +93,8 @@ pub fun destroy(harness: *Harness) bool {
     var closed: buffers.Reason = buffers.account_dnit(?harness.pool, ?harness.account);
     if (!(sel closed.none)) { ret false; }
     harness.made = false;
-    ret buffers.dnit(?harness.pool);
+    val released: err[A.Error] = buffers.dnit(?harness.pool);
+    ret sel released.ok;
 }
 
 # each test runs in its own process, so one pool per process serves it
