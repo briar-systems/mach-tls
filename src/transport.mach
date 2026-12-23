@@ -245,14 +245,9 @@ fun tcp_aliases_state(context: ptr, data: *u8, len: usize) bool {
     if (!memory_range.valid(data, len))                          { ret true; }
     if (len == 0)                                                { ret false; }
     if (!memory_range.valid(context::*u8, $size_of(TcpAdapter))) { ret true; }
+    # make_tcp found the adapter and its stream clear of each other and the driver
     val adapter: *TcpAdapter = context::*TcpAdapter;
-    if (!memory_range.valid(adapter.stream::*u8, $size_of(tcp.Stream)) ||
-        memory_range.overlap(adapter::*u8, $size_of(TcpAdapter),
-        adapter.stream::*u8, $size_of(tcp.Stream)) ||
-        net_async.aliases(adapter.driver, adapter::*u8,
-        $size_of(TcpAdapter)) ||
-        net_async.aliases(adapter.driver, adapter.stream::*u8,
-        $size_of(tcp.Stream))) { ret true; }
+    if (!memory_range.valid(adapter.stream::*u8, $size_of(tcp.Stream))) { ret true; }
     ret memory_range.overlap(adapter::*u8, $size_of(TcpAdapter), data, len) ||
         memory_range.overlap(adapter.stream::*u8, $size_of(tcp.Stream),
         data, len) || net_async.aliases(adapter.driver, data, len);
@@ -405,7 +400,11 @@ pub rec Operation {
     cancellation_error:     error.Error;
     provider:               *Provider;
     provider_drifted:       bool;
-    lock:                   mutex.Mutex;
+    # the transport state the operation, its scope and its application buffer
+    # were found clear of, nil until they have been
+    clear_runtime: *io_runtime.Runtime;
+    clear_context: ptr;
+    lock:          mutex.Mutex;
 }
 
 fun reason_error(reason: cancel.Reason) error.Error {
@@ -496,6 +495,8 @@ pub fun begin(
     operation.cancellation_error     = error.OK;
     operation.provider               = nil;
     operation.provider_drifted       = false;
+    operation.clear_runtime          = nil;
+    operation.clear_context          = nil;
     operation.lock                   = mutex.make();
     cancel.registration_make(?operation.cancellation);
     val attached: cancel.Reason = cancel.attach(scope, ?operation.cancellation, cancel_operation, operation::ptr);
@@ -511,28 +512,73 @@ pub fun begin(
     ret true;
 }
 
+# whether the ranges an operation keeps for its whole life lie clear of the
+# state behind a provider
+fun ranges_clear(provider: *Provider, operation: *Operation, scope: *cancel.Scope,
+    buffer: *u8, length: usize) bool {
+    ret !state_overlaps_loaded(provider.owner, ?provider.descriptor, operation::*u8,
+        $size_of(Operation)) &&
+        !state_overlaps_loaded(provider.owner, ?provider.descriptor, scope::*u8,
+        $size_of(cancel.Scope)) &&
+        !state_overlaps_loaded(provider.owner, ?provider.descriptor, buffer, length);
+}
+
+fun remember_clear(operation: *Operation, provider: *Provider) {
+    operation.clear_runtime = provider.descriptor.runtime;
+    operation.clear_context = provider.descriptor.context;
+}
+
+# begin an operation whose actions all go to one provider
+#
+# the operation, the scope and the buffer are checked against the provider here,
+# once, and each action then checks only the buffer it brings. an operation from
+# begin has them checked by its first action instead
+# ---
+# operation, token, kind, scope, buffer, length, context: as begin takes them
+# provider: the pinned transport the operation submits to
+# ret:      whether the operation began, false leaving it as it was
+pub fun begin_on(
+    operation: *Operation,
+    provider: *Provider,
+    token: Token,
+    kind: ApplicationKind,
+    scope: *cancel.Scope,
+    buffer: *u8,
+    length: usize,
+    context: usize,
+) bool {
+    if (operation == nil || scope == nil || !provider_valid(provider) ||
+        !ranges_clear(provider, operation, scope, buffer, length) ||
+        !begin(operation, token, kind, scope, buffer, length, context)) { ret false; }
+    remember_clear(operation, provider);
+    ret true;
+}
+
+# hand an action, its ranges already checked, to the transport
 fun action_submission(transport: *Transport, operation: *Operation, action: Action) res[io_runtime.Token, io_error.Error] {
     if (action.kind == TRANSPORT_READ) {
-        ret read(transport, operation.scope, action.buffer, action.length, action.context);
+        ret transport.submit_read(transport.context, operation.scope, action.buffer,
+            action.length, action.context);
     }
     if (action.kind == TRANSPORT_WRITE) {
-        ret write(transport, operation.scope, action.buffer, action.length, action.context);
+        ret transport.submit_write(transport.context, operation.scope, action.buffer,
+            action.length, action.context);
     }
     if (action.kind == TRANSPORT_CLOSE) {
         if (action.buffer != nil || action.length != 0) { ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_CLOSE)}; }
-        ret close(transport, operation.scope, action.context);
+        ret transport.submit_close(transport.context, operation.scope, action.context);
     }
     if (action.kind == TRANSPORT_SHUTDOWN) {
         if (action.buffer != nil || action.length != 0) {
             ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_SHUTDOWN)};
         }
-        ret shutdown(transport, operation.scope, action.context);
+        ret transport.submit_shutdown(transport.context, operation.scope, action.context);
     }
     if (action.kind == TRANSPORT_ABORT) {
         if (action.buffer != nil || action.length != 0) {
             ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_CLOSE)};
         }
-        ret abort(transport, operation.scope, action.context);
+        ret transport.submit_abort(transport.context, operation.scope, action.context);
     }
     if (action.kind == TRANSPORT_WAIT) {
         if (action.buffer != nil || action.length != 0) {
@@ -571,18 +617,15 @@ pub fun begin_action(operation: *Operation, provider: *Provider, action: Action)
     operation.state = OPERATION_SUBMITTING;
     mutex.unlock(?operation.lock);
 
-    val transport:        *Transport = provider.owner;
-    var descriptor:       Transport;
-    val valid_submission: bool       = load(transport, ?descriptor) &&
-        descriptor_equal(?descriptor, ?provider.descriptor) &&
-        !state_overlaps_loaded(transport, ?descriptor, operation::*u8,
-        $size_of(Operation)) &&
+    val transport:  *Transport = provider.owner;
+    var descriptor: Transport  = provider.descriptor;
+    val cleared:    bool       = operation.clear_runtime == descriptor.runtime &&
+        operation.clear_context == descriptor.context;
+    val valid_submission: bool = provider_valid(provider) &&
+        (cleared || ranges_clear(provider, operation, operation.scope,
+        operation.application_buffer, operation.application_length)) &&
         !state_overlaps_loaded(transport, ?descriptor, action.buffer,
-        action.length) &&
-        !state_overlaps_loaded(transport, ?descriptor,
-        operation.application_buffer, operation.application_length) &&
-        !state_overlaps_loaded(transport, ?descriptor,
-        operation.scope::*u8, $size_of(cancel.Scope));
+        action.length);
     mutex.lock(?operation.lock);
     if (operation.state != OPERATION_SUBMITTING) {
         mutex.unlock(?operation.lock);
@@ -597,6 +640,7 @@ pub fun begin_action(operation: *Operation, provider: *Provider, action: Action)
         ret false;
     }
     operation.provider = provider;
+    remember_clear(operation, provider);
     mutex.unlock(?operation.lock);
 
     val submitted: res[io_runtime.Token, io_error.Error] =
