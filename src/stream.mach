@@ -44,6 +44,7 @@ use tls.engine;
 use tls.error;
 use tls.memory_range;
 use tls.record;
+use tls.secret_copy;
 use tls.server;
 #[testing]
 use tls.test.pool;
@@ -439,14 +440,11 @@ fun externally_owned(stream: *Stream, data: *u8, len: usize) bool {
     ret !engine_aliases_borrowed(stream, data, len);
 }
 
+# beginning the operation checks them against each other and the transport
 fun operation_inputs_valid(stream: *Stream, scope: *cancel.Scope,
     buffer: *u8, len: usize) bool {
-    if (!externally_owned(stream, scope::*u8, $size_of(cancel.Scope)) ||
-        !externally_owned(stream, buffer, len) ||
-        transport.state_overlaps(?stream.lower.descriptor, scope::*u8,
-        $size_of(cancel.Scope)) ||
-        transport.state_overlaps(?stream.lower.descriptor, buffer, len)) { ret false; }
-    ret !memory_range.overlap(scope::*u8, $size_of(cancel.Scope), buffer, len);
+    ret externally_owned(stream, scope::*u8, $size_of(cancel.Scope)) &&
+        externally_owned(stream, buffer, len);
 }
 
 fun configuration_disjoint(stream: *Stream, lower: *transport.Transport) bool {
@@ -834,25 +832,6 @@ fun handle_alert(stream: *Stream, lane: *Lane, data: *u8, length: usize) bool {
     ret true;
 }
 
-fun copy_secret_to_public(dst: *u8, src: *^u8, length: usize) {
-    var i: usize = 0;
-    for (i + 8 <= length) {
-        dst[i]     = src[i]:>u8;
-        dst[i + 1] = src[i + 1]:>u8;
-        dst[i + 2] = src[i + 2]:>u8;
-        dst[i + 3] = src[i + 3]:>u8;
-        dst[i + 4] = src[i + 4]:>u8;
-        dst[i + 5] = src[i + 5]:>u8;
-        dst[i + 6] = src[i + 6]:>u8;
-        dst[i + 7] = src[i + 7]:>u8;
-        i          = i + 8;
-    }
-    for (i < length) {
-        dst[i] = src[i]:>u8;
-        i      = i + 1;
-    }
-}
-
 fun consume_plaintext(stream: *Stream, lane: *Lane) bool {
     if (stream.plaintext_read >= stream.plaintext_len) { ret false; }
     val snapshot: transport.Snapshot = transport.snapshot(?lane.operation);
@@ -861,7 +840,7 @@ fun consume_plaintext(stream: *Stream, lane: *Lane) bool {
     val remaining: usize = lane.operation.application_length - snapshot.application_bytes;
     var amount:    usize = available;
     if (amount > remaining) { amount = remaining; }
-    copy_secret_to_public(?lane.operation.application_buffer[snapshot.application_bytes],
+    secret_copy.reveal(?lane.operation.application_buffer[snapshot.application_bytes],
         ?stream.opened.data[stream.plaintext_read], amount);
     if (!transport.advance(?lane.operation, amount)) {
         finish(stream, lane, error.INTERNAL_ERROR, false);
@@ -1018,11 +997,7 @@ fun process_record(stream: *Stream, lane: *Lane) bool {
         # a handshake message is revealed over its own consumed ciphertext, which
         # is always longer than the plaintext it carried
         if (protected) {
-            var i: usize = 0;
-            for (i < content_length) {
-                input[i] = stream.opened.data[i]:>u8;
-                i        = i + 1;
-            }
+            secret_copy.reveal(input, stream.opened.data, content_length);
             buffer.secret_release(stream.secrets, ?stream.opened);
             content = input;
         }
@@ -1301,8 +1276,8 @@ fun begin_lane(stream: *Stream, lane: *Lane, token: transport.Token,
     kind: transport.ApplicationKind, scope: *cancel.Scope, buffer: *u8,
     length: usize, context: usize) bool {
     if (!token_free(stream, lane, token) ||
-        !transport.begin(?lane.operation, token, kind, scope, buffer, length,
-        context)) { ret false; }
+        !transport.begin_on(?lane.operation, ?stream.lower, token, kind, scope,
+        buffer, length, context)) { ret false; }
     lane.pending_action = 0;
     lane.park           = PARK_NONE;
     ret true;
