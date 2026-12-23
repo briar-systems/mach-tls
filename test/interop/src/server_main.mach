@@ -13,10 +13,10 @@ use std.allocator.page;
 use std.chrono.duration;
 use std.chrono.time;
 use std.crypto.ct;
-use std.filesystem;
 use io_error: std.io.error;
 use std.io.file;
 use io_runtime: std.io.runtime;
+use io_stream:  std.io.stream;
 use mem_secret: std.memory.secret;
 use std.net.ip;
 use std.net.tcp;
@@ -305,13 +305,13 @@ var connection_runtime:        io_runtime.Runtime;
 
 fun read_fixture(path: str, buffer: *u8, capacity: usize,
     length: *usize) bool {
-    val opened: res[filesystem.File, io_error.Error] = file.open_confined(
+    val opened: res[io_stream.File, io_error.Error] = file.open_confined(
         ?fixtures, path, file.read_options());
     if (sel opened.err) { ret false; }
-    var handle: filesystem.File            = opened.ok;
+    var handle: io_stream.File             = opened.ok;
     val read:   res[usize, io_error.Error] = file.read_at(handle, buffer,
         capacity, 0);
-    filesystem.close(?handle);
+    io_stream.close(?handle);
     if (sel read.err) { ret false; }
     @length = read.ok;
     ret @length != 0 && @length < capacity;
