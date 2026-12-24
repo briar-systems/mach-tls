@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-12-24
+
 ### Added
 
 - `stream.send_batch` lets one application write seal several records into one transport write (#192). A stream starts at one record, as before.
