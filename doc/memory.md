@@ -44,6 +44,12 @@ record), each plain and secret, and one secret class of
   announces, never past `HEADER + max_receive_record_plaintext + 256`
 - a record being written or opened takes one chunk sized for it and returns it
   when the record is done
+- a write on a Stream given `stream.send_batch(stream, n)` takes one chunk for
+  up to `n` records, each at most `HEADER + 8 + max_send_record_plaintext + 1 +
+  TAG` bytes, and sends them in one transport write. A larger class for that
+  size is worth adding. A batch the account cannot hold falls back to one
+  record, so only the budget for one is ever required, and the lane's budget
+  should leave room for a read's two buffers beside a batch
 - handshake buffers follow the handshake's actual messages, bounded by the
   limits in [`client.md`](client.md) and [`server.md`](server.md).
   `server.storage_requirements` reports the ServerHello and flight output a

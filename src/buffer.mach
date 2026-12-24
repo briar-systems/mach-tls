@@ -132,6 +132,24 @@ pub fun reserve(lease: Lease, region: *Region, bytes: usize, keep: usize) Outcom
     ret reserve_from(lease, region, bytes, 0, keep);
 }
 
+# as reserve for a region that keeps nothing, but a refusal is final: it leaves
+# the region unchanged and registers no wake-up
+pub fun try_reserve(lease: Lease, region: *Region, bytes: usize) bool {
+    if (region == nil || region.flying)             { ret false; }
+    if (region.held && region.chunk.bytes >= bytes) { ret true; }
+    val got: buffers.Acquired = buffers.source_acquire(lease.source, lease.account,
+        request(lease.lane, bytes, false), false);
+    var status: buffers.Status = got.status;
+    if (!(sel status.ok)) { ret false; }
+    if (got.chunk.data == nil || got.chunk.bytes < bytes || !release(lease, region, 0)) {
+        buffers.source_release(lease.source, lease.account, got.chunk);
+        ret false;
+    }
+    region.chunk = got.chunk;
+    region.held  = true;
+    ret true;
+}
+
 # as reserve, but a new chunk starts with the keep bytes found at from, so a
 # growing buffer compacts in the same copy
 pub fun reserve_from(lease: Lease, region: *Region, bytes: usize, from: usize,

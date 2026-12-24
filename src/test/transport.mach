@@ -669,6 +669,7 @@ fun make_leased_stream(value: *stream.Stream, core: *client.Handshake,
     value.handshake_complete       = true;
     value.receive_record_plaintext = record.MAX_PLAINTEXT;
     value.send_record_plaintext    = record.MAX_PLAINTEXT;
+    value.send_records             = 1;
     value.memory                   = memory;
     value.secrets                  = secrets;
     value.wire_in                  = buffer.empty();
@@ -1275,6 +1276,120 @@ test stream__a_write_that_waits_for_memory_parks_and_resumes_where_it_stopped {
         !operation_ok(cancel.dnit(?scope)) ||
         !runtime_closed(io_runtime.close(?runtime)) ||
         !runtime_ok(io_runtime.dnit(?runtime))) { ret 11; }
+    ret 0;
+}
+
+#[testing]
+val BATCH_BYTES:   usize = 2 * record.MAX_PLAINTEXT + 100;
+#[testing]
+var batch_content: [BATCH_BYTES]u8;
+#[testing]
+var batch_opened:  [record.MAX_PLAINTEXT + 256]^u8;
+
+# the records at `wire` open in order into `batch_content`, from byte `from`
+#[testing]
+fun batch_opens(cipher: *record.Cipher, wire: *u8, length: usize, from: usize) bool {
+    var read: usize = 0;
+    var at:   usize = from;
+    for (read < length) {
+        val opened: record.Opened = record.open(cipher, ?wire[read], length - read,
+            contracts.SecretBuffer{data: ?batch_opened[0], capacity: record.MAX_PLAINTEXT + 256});
+        if (opened.error != error.OK || opened.consumed == 0
+            || opened.written > BATCH_BYTES - at) { ret false; }
+        var i: usize = 0;
+        for (i < opened.written) {
+            if (batch_opened[i]:>u8 != batch_content[at + i]) { ret false; }
+            i = i + 1;
+        }
+        read = read + opened.consumed;
+        at   = at + opened.written;
+    }
+    ret true;
+}
+
+test stream__a_batch_seals_several_records_into_one_write {
+    var runtime: io_runtime.Runtime;
+    if (!make_runtime(?runtime, 16)) { ret 1; }
+    var scope: cancel.Scope;
+    if (!operation_ok(cancel.make_root(?scope, opt[time.Instant].none{}))) { ret 2; }
+    var transport_state: TestTransport;
+    var adapter:         transport.Transport;
+    make_test_transport(?adapter, ?transport_state, ?runtime);
+    var secure: stream.Stream;
+    if (!make_open_stream(?secure, ?core_a, ?adapter)) { ret 3; }
+    var i: usize = 0;
+    for (i < BATCH_BYTES) {
+        batch_content[i] = (i * 7)::u8;
+        i                = i + 1;
+    }
+    if (stream.send_batch(?secure, 0) ||
+        stream.send_batch(?secure, stream.MAX_SEND_RECORDS + 1) ||
+        !stream.send_batch(?secure, 2)) { ret 4; }
+
+    # two full records leave together, and count once the socket has them all
+    if (!stream.write(?secure, ?scope, transport.Token{index: 54, generation: 1},
+        ?batch_content[0], BATCH_BYTES, 0)) { ret 5; }
+    val full: usize = record.HEADER_SIZE + record.MAX_PLAINTEXT + 1 + record.TAG_SIZE;
+    if (secure.wire_output_len != 2 * full || transport_state.writes != 1 ||
+        !batch_opens(?secure.read_cipher, live(?secure).lower_buffer, 2 * full, 0)) { ret 6; }
+    var completion: io_runtime.Completion;
+    if (!runtime_ok(io_runtime.complete(?runtime, live(?secure).lower_token,
+        full + 1, 0, false)) || !take_one(?runtime, ?completion) ||
+        !stream.accept(?secure, ?completion) ||
+        transport.snapshot(live(?secure)).application_bytes != 0) { ret 7; }
+    if (!runtime_ok(io_runtime.complete(?runtime, live(?secure).lower_token,
+        full - 1, 0, false)) || !take_one(?runtime, ?completion) ||
+        !stream.accept(?secure, ?completion) ||
+        transport.snapshot(live(?secure)).application_bytes != 2 * record.MAX_PLAINTEXT) { ret 8; }
+
+    # the rest is a shorter record of its own
+    val rest: usize = record.HEADER_SIZE + 100 + 1 + record.TAG_SIZE;
+    if (secure.wire_output_len != rest || !batch_opens(?secure.read_cipher,
+        live(?secure).lower_buffer, rest, 2 * record.MAX_PLAINTEXT)) { ret 9; }
+    if (!runtime_ok(io_runtime.complete(?runtime, live(?secure).lower_token, rest, 0, false)) ||
+        !take_one(?runtime, ?completion) || !stream.accept(?secure, ?completion)) { ret 10; }
+    val finished: transport.Snapshot = transport.snapshot(live(?secure));
+    if (finished.state != transport.OPERATION_TERMINAL || finished.terminal_error != error.OK ||
+        finished.application_bytes != BATCH_BYTES || transport_state.writes != 3 ||
+        secure.wire_out.held) { ret 11; }
+    if (!settle(?secure) || !stream.destroy(?secure) || !operation_ok(cancel.dnit(?scope)) ||
+        !runtime_closed(io_runtime.close(?runtime)) ||
+        !runtime_ok(io_runtime.dnit(?runtime))) { ret 12; }
+    ret 0;
+}
+
+test stream__a_batch_the_budget_refuses_goes_out_in_the_buffer_for_one_record {
+    # room for one record, the scratch it is sealed in and both contexts. the
+    # first record goes alone, and the short last one fits beside the second
+    val budget:  usize = 2 * record.CONTEXT_SIZE + 2 * 17408;
+    var runtime: io_runtime.Runtime;
+    if (!make_runtime(?runtime, 16) || !pool.make(?parked_harness, 1 << 20, budget)) { ret 1; }
+    var scope: cancel.Scope;
+    if (!operation_ok(cancel.make_root(?scope, opt[time.Instant].none{}))) { ret 2; }
+    var transport_state: TestTransport;
+    var adapter:         transport.Transport;
+    make_test_transport(?adapter, ?transport_state, ?runtime);
+    var secure: stream.Stream;
+    if (!make_leased_stream(?secure, ?core_a, ?adapter, pool.lease(?parked_harness),
+        pool.secret_lease(?parked_harness)) || !stream.send_batch(?secure, 4)) { ret 3; }
+    if (!stream.write(?secure, ?scope, transport.Token{index: 55, generation: 1},
+        ?batch_content[0], BATCH_BYTES, 0)) { ret 4; }
+    var writes: usize = 0;
+    for (transport.snapshot(live(?secure)).state != transport.OPERATION_TERMINAL) {
+        writes = writes + 1;
+        if (transport_state.writes != writes || writes > 2) { ret 5; }
+        var completion: io_runtime.Completion;
+        if (!runtime_ok(io_runtime.complete(?runtime, live(?secure).lower_token,
+            secure.wire_output_len, 0, false)) || !take_one(?runtime, ?completion) ||
+            !stream.accept(?secure, ?completion)) { ret 6; }
+    }
+    val finished: transport.Snapshot = transport.snapshot(live(?secure));
+    if (writes != 2 || finished.terminal_error != error.OK ||
+        finished.application_bytes != BATCH_BYTES || pool.ready(?parked_harness)) { ret 7; }
+    if (!settle(?secure) || !stream.destroy(?secure) || pool.held(?parked_harness) != 0 ||
+        !pool.destroy(?parked_harness) || !operation_ok(cancel.dnit(?scope)) ||
+        !runtime_closed(io_runtime.close(?runtime)) ||
+        !runtime_ok(io_runtime.dnit(?runtime))) { ret 8; }
     ret 0;
 }
 
