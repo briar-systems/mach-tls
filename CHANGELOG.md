@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.21.2] - 2026-12-25
+
 ### Changed
 
 - Finding the end of a TLS 1.3 record's padding looks at eight bytes at a time, still in constant time (#204). It took half of all the work of receiving a large upload.
