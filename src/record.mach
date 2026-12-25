@@ -846,20 +846,62 @@ fun mark_peer_failure(cipher: *Cipher, error: tls_error.Error, alert: AlertDescr
 }
 
 #[constant_time("soft")]
+#[inline("always")]
+fun read_u64_secret(data: *^u8, offset: usize) ^u64 {
+    ret data[offset]::^u64 | (data[offset + 1]::^u64 << 8)
+        | (data[offset + 2]::^u64 << 16) | (data[offset + 3]::^u64 << 24)
+        | (data[offset + 4]::^u64 << 32) | (data[offset + 5]::^u64 << 40)
+        | (data[offset + 6]::^u64 << 48) | (data[offset + 7]::^u64 << 56);
+}
+
+# finds the content type, the last byte of a TLS 1.3 record that is not padding
+#
+# how much of a record is padding stays secret until all of it was read. so every byte is
+# looked at, eight at a time, and the last eight that are not all zero are kept and then
+# looked at one by one
+# ---
+# data:         the record's plaintext
+# length:       its bytes
+# has_content:  set to whether any of them is not zero
+# decoded_type: set to the last that is not
+# decoded_end:  set to the length up to and with that byte
+#[constant_time("soft")]
 fun inspect_inner(data: *^u8, length: usize, has_content: *bool,
     decoded_type: *ContentType, decoded_end: *usize) {
-    var present:      ^u8    = 0;
+    var last:  ^u64   = 0;
+    var start: ^usize = 0;
+    var at:    usize  = 0;
+    for (length - at >= 8) {
+        val word:    ^u64 = read_u64_secret(data, at);
+        val nonzero: ^u8  = 1 ^ ct.is_zero[u64](word);
+        last  = ct.select_u64(nonzero, word, last);
+        start = ct.select_usize(nonzero, at, start);
+        at    = at + 8;
+    }
+
+    # what is left over, as a word whose missing bytes are padding
+    var tail:  ^u64  = 0;
+    var index: usize = 0;
+    for (at + index < length) {
+        tail  = tail | (data[at + index]::^u64 << (index * 8)::u64);
+        index = index + 1;
+    }
+    val in_tail: ^u8 = 1 ^ ct.is_zero[u64](tail);
+    last  = ct.select_u64(in_tail, tail, last);
+    start = ct.select_usize(in_tail, at, start);
+
     var content_type: ^u8    = 0;
     var content_end:  ^usize = 0;
-    var i:            usize  = 0;
-    for (i < length) {
-        val nonzero: ^u8 = 1 ^ ct.is_zero[u8](data[i]);
-        present      = present | nonzero;
-        content_type = ct.select_u8(nonzero, data[i], content_type);
-        content_end  = ct.select_usize(nonzero, i + 1, content_end);
-        i            = i + 1;
+    index = 0;
+    for (index < 8) {
+        val value:   ^u8 = (last >> (index * 8)::u64)::^u8;
+        val nonzero: ^u8 = 1 ^ ct.is_zero[u8](value);
+        content_type = ct.select_u8(nonzero, value, content_type);
+        content_end  = ct.select_usize(nonzero, start + index + 1, content_end);
+        index        = index + 1;
     }
-    has_content[0]  = present:>u8 != 0;
+
+    has_content[0]  = (1 ^ ct.is_zero[u64](last)):>u8 != 0;
     decoded_type[0] = content_type:>u8;
     decoded_end[0]  = content_end:>usize;
 }
@@ -1779,6 +1821,37 @@ test record__fragmented_ciphertext_and_output_retries_do_not_consume_state {
         contracts.SecretBuffer{data: ?plaintext[0], capacity: 16});
     if (opened.status != PARSE_READY || opened.error != tls_error.OK || opened.written != 4
         || opened.consumed != sealed.written || receiver.sequence != 1 || fake_open_calls != 1) { ret 4; }
+    ret 0;
+}
+
+# every place the type can end in the words it is looked for in, with padding behind it
+# and none
+test inspect_inner__finds_the_type_at_every_place {
+    var data:   [32]^u8;
+    var length: usize = 0;
+    for (length <= 32) {
+        var i: usize = 0;
+        for (i < 32) {
+            data[i] = 0;
+            i       = i + 1;
+        }
+        var found: bool        = true;
+        var kind:  ContentType = 9;
+        var end:   usize       = 9;
+        inspect_inner(?data[0], length, ?found, ?kind, ?end);
+        if (found || kind != 0 || end != 0) { ret 1; }
+
+        var last: usize = 0;
+        for (last < length) {
+            # content before it has zeroes and other values in it
+            data[last] = (20 + last)::u8;
+            inspect_inner(?data[0], length, ?found, ?kind, ?end);
+            if (!found || kind != (20 + last)::u8 || end != last + 1) { ret 2; }
+            if (last % 3 == 0)                                        { data[last] = 0; }
+            last = last + 1;
+        }
+        length = length + 1;
+    }
     ret 0;
 }
 
