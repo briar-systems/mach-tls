@@ -5,6 +5,9 @@
 ### Changed
 
 - An operation no longer searches the runtime's and the driver's tables for the buffers it brings (#195). `begin_on`, `begin_action`, `accept` and the unpinned submissions check them against each other, the transport and its context. `valid`, `pin`, `make_tcp`, `state_overlaps` and a stream's `init` search as before, so the records a stream keeps are still checked when it is made. The cost of a read or write no longer grows with the number of connections.
+- A stream seals application data from where it is, without a copy in secret memory (#196). Writing takes no secret chunk any more, so a stream waits for one buffer where it waited for two, and a lane's budget needs no room for a sealing scratch.
+- **Breaking:** `record.seal_public` takes neither padding nor a scratch. `record.aead` and `record.keyed_aead` take the member's public seal after its seal, and an `Aead` holds it (#196).
+- `mach-crypto` moves to `^0.31.2` and std to `^11.6.0`.
 
 ### Fixed
 

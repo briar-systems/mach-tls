@@ -11,7 +11,6 @@ use std.types.bool.true;
 use std.types.size.usize;
 use tls_error: tls.error;
 use tls.memory_range;
-use tls.secret_copy;
 
 pub def ContentType: u8;
 
@@ -110,23 +109,31 @@ pub rec AlertMessage {
 # an aead member is keyed one of two ways. a per-call member takes the raw key
 # on every record through seal and open. a keyed member expands the key once,
 # at install, into a context the caller lends the cipher and runs every record
-# against it through seal_with and open_with. a member sets exactly one pair.
+# against it through seal_with and open_with. a member sets one way in full and
+# nothing of the other. seal_public and seal_public_with take plaintext that is
+# public already, with a public suffix sealed after it.
 pub def SealFun: fun(contracts.SecretBytes, contracts.Bytes, contracts.Bytes,
     contracts.SecretBytes, contracts.Buffer) contracts.Operation;
 pub def OpenFun: fun(contracts.SecretBytes, contracts.Bytes, contracts.Bytes,
     contracts.Bytes, contracts.SecretBuffer) contracts.Operation;
+pub def SealPublicFun: fun(contracts.SecretBytes, contracts.Bytes, contracts.Bytes,
+    contracts.Bytes, contracts.Bytes, contracts.Buffer) contracts.Operation;
+pub def SealPublicWithFun: fun(*aes_gcm.Context, contracts.Bytes, contracts.Bytes,
+    contracts.Bytes, contracts.Bytes, contracts.Buffer) contracts.Operation;
 pub def SealWithFun: fun(*aes_gcm.Context, contracts.Bytes, contracts.Bytes,
     contracts.SecretBytes, contracts.Buffer) contracts.Operation;
 pub def OpenWithFun: fun(*aes_gcm.Context, contracts.Bytes, contracts.Bytes,
     contracts.Bytes, contracts.SecretBuffer) contracts.Operation;
 
 pub rec Aead {
-    kind:      Algorithm;
-    key_size:  usize;
-    seal:      SealFun;
-    open:      OpenFun;
-    seal_with: SealWithFun;
-    open_with: OpenWithFun;
+    kind:             Algorithm;
+    key_size:         usize;
+    seal:             SealFun;
+    seal_public:      SealPublicFun;
+    open:             OpenFun;
+    seal_with:        SealWithFun;
+    seal_public_with: SealPublicWithFun;
+    open_with:        OpenWithFun;
 }
 
 # the storage a keyed member's context needs, from the context's own type, so
@@ -409,37 +416,42 @@ fun valid_public_alert(protocol: Protocol, data: *u8) bool {
     ret decode_alert(protocol, data, 2, ?message) == tls_error.OK;
 }
 
-pub fun aead(kind: Algorithm, seal: SealFun, open: OpenFun) Aead {
+pub fun aead(kind: Algorithm, seal: SealFun, seal_public: SealPublicFun,
+    open: OpenFun) Aead {
     var result: Aead;
-    result.kind = kind;
-    result.seal = seal;
-    result.open = open;
+    result.kind        = kind;
+    result.seal        = seal;
+    result.seal_public = seal_public;
+    result.open        = open;
     if (kind == AES_128_GCM)                              { result.key_size = 16; }
     if (kind == AES_256_GCM || kind == CHACHA20_POLY1305) { result.key_size = 32; }
     ret result;
 }
 
 pub fun keyed_aead(kind: Algorithm, seal_with: SealWithFun,
-    open_with: OpenWithFun) Aead {
+    seal_public_with: SealPublicWithFun, open_with: OpenWithFun) Aead {
     var result: Aead;
-    result.kind      = kind;
-    result.seal_with = seal_with;
-    result.open_with = open_with;
+    result.kind             = kind;
+    result.seal_with        = seal_with;
+    result.seal_public_with = seal_public_with;
+    result.open_with        = open_with;
     if (kind == AES_128_GCM) { result.key_size = 16; }
     if (kind == AES_256_GCM) { result.key_size = 32; }
     ret result;
 }
 
 pub fun aes_128_gcm() Aead {
-    ret keyed_aead(AES_128_GCM, aes_gcm.seal_with, aes_gcm.open_with);
+    ret keyed_aead(AES_128_GCM, aes_gcm.seal_with, aes_gcm.seal_public_with,
+        aes_gcm.open_with);
 }
 
 pub fun aes_256_gcm() Aead {
-    ret keyed_aead(AES_256_GCM, aes_gcm.seal_with, aes_gcm.open_with);
+    ret keyed_aead(AES_256_GCM, aes_gcm.seal_with, aes_gcm.seal_public_with,
+        aes_gcm.open_with);
 }
 
 pub fun chacha20_poly1305() Aead {
-    ret aead(CHACHA20_POLY1305, chacha.seal, chacha.open);
+    ret aead(CHACHA20_POLY1305, chacha.seal, chacha.seal_public, chacha.open);
 }
 
 fun valid_aead(value: Aead) bool {
@@ -448,11 +460,12 @@ fun valid_aead(value: Aead) bool {
     if (value.kind == AES_256_GCM || value.kind == CHACHA20_POLY1305) { expected = 32; }
     if (expected == 0 || value.key_size != expected)                  { ret false; }
     if (keyed(value)) {
-        ret value.seal == nil && value.open == nil &&
+        ret value.seal == nil && value.seal_public == nil && value.open == nil &&
+            value.seal_public_with != nil &&
             (value.kind == AES_128_GCM || value.kind == AES_256_GCM);
     }
-    ret value.seal != nil && value.open != nil && value.seal_with == nil &&
-        value.open_with == nil;
+    ret value.seal != nil && value.seal_public != nil && value.open != nil &&
+        value.seal_with == nil && value.seal_public_with == nil && value.open_with == nil;
 }
 
 # whether a member needs a context lent at install
@@ -610,6 +623,15 @@ fun seal_with_cipher(cipher: *Cipher, nonce: contracts.Bytes, aad: contracts.Byt
         nonce, aad, plaintext, output);
 }
 
+fun seal_public_with_cipher(cipher: *Cipher, nonce: contracts.Bytes, aad: contracts.Bytes,
+    plaintext: contracts.Bytes, suffix: contracts.Bytes, output: contracts.Buffer) contracts.Operation {
+    if (keyed(cipher.aead)) {
+        ret cipher.aead.seal_public_with(cipher.context, nonce, aad, plaintext, suffix, output);
+    }
+    ret cipher.aead.seal_public(contracts.SecretBytes{data: ?cipher.key[0], len: cipher.key_len},
+        nonce, aad, plaintext, suffix, output);
+}
+
 fun open_with_cipher(cipher: *Cipher, nonce: contracts.Bytes, aad: contracts.Bytes,
     input: contracts.Bytes, output: contracts.SecretBuffer) contracts.Operation {
     if (keyed(cipher.aead)) {
@@ -727,9 +749,9 @@ pub fun seal(
     ret Sealed{error: tls_error.OK, alert: NO_ALERT, written: required, required: required};
 }
 
-# seal a public payload into a protected record with one copy into `scratch`
+# seal a public payload into a protected record, straight from where it is
 pub fun seal_public(cipher: *Cipher, content_type: ContentType, content: contracts.Bytes,
-    padding: usize, scratch: contracts.SecretBuffer, output: contracts.Buffer) Sealed {
+    output: contracts.Buffer) Sealed {
     if (cipher_owner_data(cipher) == nil || !cipher.installed || cipher.failed || !valid_aead(cipher.aead)) {
         ret seal_failure(tls_error.ILLEGAL_PARAMETER, NO_ALERT, 0);
     }
@@ -752,39 +774,30 @@ pub fun seal_public(cipher: *Cipher, content_type: ContentType, content: contrac
     var nonce: [12]u8;
     make_nonce(cipher, ?nonce[0]);
     if (cipher.protocol == TLS13) {
-        if (!valid_inner_type(content_type) || padding > MAX_INNER_PLAINTEXT || content.len + 1 > MAX_INNER_PLAINTEXT - padding) {
+        if (!valid_inner_type(content_type)) {
             ret seal_failure(tls_error.RECORD_OVERFLOW, RECORD_OVERFLOW_ALERT, 0);
         }
-        val inner_length:     usize = content.len + 1 + padding;
+        val inner_length:     usize = content.len + 1;
         val encrypted_length: usize = inner_length + TAG_SIZE;
         val required:         usize = HEADER_SIZE + encrypted_length;
-        if (scratch.data == nil || scratch.capacity < inner_length ||
-            output.capacity < required ||
+        if (output.capacity < required ||
             !memory_range.valid(output.data, required) ||
             cipher_owner_overlaps(cipher, output.data, required) ||
-            secret_public_overlap(scratch.data, inner_length, content.data, content.len) ||
-            secret_public_overlap(scratch.data, inner_length,
-            cipher_owner_data(cipher), $size_of(Cipher)) ||
-            memory_range.overlap(content.data, content.len, output.data, required) ||
-            secret_public_overlap(scratch.data, inner_length, output.data, required)) {
+            memory_range.overlap(content.data, content.len, output.data, required)) {
             ret seal_failure(tls_error.RESOURCE_LIMIT, NO_ALERT, required);
         }
-        secret_copy.conceal(scratch.data, content.data, content.len);
-        scratch.data[content.len] = content_type:>u8;
-        var i: usize = content.len + 1;
-        for (i < inner_length) {
-            scratch.data[i] = 0;
-            i               = i + 1;
-        }
+        # the content type follows the content inside the record
+        var inner_type: [1]u8;
+        inner_type[0] = content_type;
         var aad: [5]u8;
         write_header(?aad[0], APPLICATION_DATA, 0x0303, encrypted_length);
-        val operation: contracts.Operation = seal_with_cipher(cipher,
+        val operation: contracts.Operation = seal_public_with_cipher(cipher,
             contracts.Bytes{data: ?nonce[0], len: 12},
             contracts.Bytes{data: ?aad[0], len: 5},
-            contracts.SecretBytes{data: scratch.data, len: inner_length},
+            content,
+            contracts.Bytes{data: ?inner_type[0], len: 1},
             contracts.Buffer{data: ?output.data[HEADER_SIZE], capacity: encrypted_length},
         );
-        ct.zeroize(scratch.data, inner_length);
         if (operation.error != contracts.OK || operation.written != encrypted_length) {
             zero_public(output.data, required);
             cipher.failed = true;
@@ -795,32 +808,25 @@ pub fun seal_public(cipher: *Cipher, content_type: ContentType, content: contrac
         ret Sealed{error: tls_error.OK, alert: NO_ALERT, written: required, required: required};
     }
 
-    if (padding != 0) { ret seal_failure(tls_error.ILLEGAL_PARAMETER, NO_ALERT, 0); }
     var explicit_length: usize = 0;
     if (cipher.aead.kind == AES_128_GCM || cipher.aead.kind == AES_256_GCM) { explicit_length = TLS12_AES_EXPLICIT_NONCE; }
     val encrypted_length: usize = explicit_length + content.len + TAG_SIZE;
     val required:         usize = HEADER_SIZE + encrypted_length;
-    if ((content.len > 0 && (scratch.data == nil || scratch.capacity < content.len)) ||
-        output.capacity < required || !memory_range.valid(output.data, required) ||
+    if (output.capacity < required || !memory_range.valid(output.data, required) ||
         cipher_owner_overlaps(cipher, output.data, required) ||
-        secret_public_overlap(scratch.data, content.len, content.data, content.len) ||
-        secret_public_overlap(scratch.data, content.len,
-        cipher_owner_data(cipher), $size_of(Cipher)) ||
-        memory_range.overlap(content.data, content.len, output.data, required) ||
-        secret_public_overlap(scratch.data, content.len, output.data, required)) {
+        memory_range.overlap(content.data, content.len, output.data, required)) {
         ret seal_failure(tls_error.RESOURCE_LIMIT, NO_ALERT, required);
     }
-    secret_copy.conceal(scratch.data, content.data, content.len);
     var aad: [13]u8;
     make_tls12_aad(cipher.sequence, content_type, content.len, ?aad[0]);
-    val operation: contracts.Operation = seal_with_cipher(cipher,
+    val operation: contracts.Operation = seal_public_with_cipher(cipher,
         contracts.Bytes{data: ?nonce[0], len: 12},
         contracts.Bytes{data: ?aad[0], len: 13},
-        contracts.SecretBytes{data: scratch.data, len: content.len},
+        content,
+        contracts.Bytes{data: nil, len: 0},
         contracts.Buffer{data: ?output.data[HEADER_SIZE + explicit_length],
         capacity: content.len + TAG_SIZE},
     );
-    if (content.len > 0) { ct.zeroize(scratch.data, content.len); }
     if (operation.error != contracts.OK || operation.written != content.len + TAG_SIZE) {
         zero_public(output.data, required);
         cipher.failed = true;
@@ -1030,6 +1036,30 @@ fun fake_seal(key: contracts.SecretBytes, nonce: contracts.Bytes, aad: contracts
         i                              = i + 1;
     }
     ret contracts.Operation{error: contracts.OK, written: required};
+}
+
+# what fake_seal gives for the plaintext and the suffix joined
+#[testing]
+fun fake_seal_public(key: contracts.SecretBytes, nonce: contracts.Bytes, aad: contracts.Bytes,
+    plaintext: contracts.Bytes, suffix: contracts.Bytes, output: contracts.Buffer) contracts.Operation {
+    var joined: [64]^u8;
+    if (plaintext.len + suffix.len > 64) { ret contracts.Operation{error: contracts.INVALID_INPUT, written: 0}; }
+    var i: usize = 0;
+    for (i < plaintext.len) {
+        joined[i] = plaintext.data[i];
+        i         = i + 1;
+    }
+    for (i < plaintext.len + suffix.len) {
+        joined[i] = suffix.data[i - plaintext.len];
+        i         = i + 1;
+    }
+    ret fake_seal(key, nonce, aad, contracts.SecretBytes{data: ?joined[0], len: i}, output);
+}
+
+#[testing]
+fun wide_fail_seal_public(key: contracts.SecretBytes, nonce: contracts.Bytes, aad: contracts.Bytes,
+    plaintext: contracts.Bytes, suffix: contracts.Bytes, output: contracts.Buffer) contracts.Operation {
+    ret wide_fail_seal(key, nonce, aad, contracts.SecretBytes{data: nil, len: 0}, output);
 }
 
 #[constant_time("soft")]
@@ -1393,7 +1423,7 @@ test record__tls_1_3_encrypts_type_and_padding_and_authenticates_before_release 
         iv[i] = (0xa0 + i)::u8;
         i     = i + 1;
     }
-    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_open);
+    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     var sender:    Cipher;
     var receiver:  Cipher;
     if (!install(?sender, TLS13, algorithm, contracts.SecretBytes{data: ?key[0], len: 16}, contracts.Bytes{data: ?iv[0], len: 12}, nil)
@@ -1445,7 +1475,7 @@ test record__tls_1_2_aes_and_chacha_nonce_layouts_round_trip {
     var aes_key: [16]^u8;
     test_key(?aes_key[0], 16);
     var aes_iv:       [4]u8 = [4]u8{1, 2, 3, 4};
-    val aes:          Aead  = aead(AES_128_GCM, fake_seal, fake_open);
+    val aes:          Aead  = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     var aes_sender:   Cipher;
     var aes_receiver: Cipher;
     install(?aes_sender, TLS12, aes, contracts.SecretBytes{data: ?aes_key[0], len: 16}, contracts.Bytes{data: ?aes_iv[0], len: 4}, nil);
@@ -1470,7 +1500,7 @@ test record__tls_1_2_aes_and_chacha_nonce_layouts_round_trip {
         chacha_iv[i] = i::u8;
         i            = i + 1;
     }
-    val chacha:          Aead = aead(CHACHA20_POLY1305, fake_seal, fake_open);
+    val chacha:          Aead = aead(CHACHA20_POLY1305, fake_seal, fake_seal_public, fake_open);
     var chacha_sender:   Cipher;
     var chacha_receiver: Cipher;
     install(?chacha_sender, TLS12, chacha, contracts.SecretBytes{data: ?chacha_key[0], len: 32}, contracts.Bytes{data: ?chacha_iv[0], len: 12}, nil);
@@ -1487,7 +1517,7 @@ test record__sequence_exhaustion_and_key_transitions_are_explicit {
     var key: [16]^u8;
     test_key(?key[0], 16);
     var iv:        [12]u8;
-    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_open);
+    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     var cipher:    Cipher;
     install(?cipher, TLS13, algorithm, contracts.SecretBytes{data: ?key[0], len: 16}, contracts.Bytes{data: ?iv[0], len: 12}, nil);
     cipher.sequence = 0xffffffffffffffff;
@@ -1515,7 +1545,7 @@ test record__installation_rejects_self_aliased_public_iv_ownership {
         i     = i + 1;
     }
     var cipher:    Cipher;
-    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_open);
+    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     if (!install(?cipher, TLS13, algorithm,
         contracts.SecretBytes{data: ?key[0], len: 16},
         contracts.Bytes{data: ?iv[0], len: 12}, nil)) { ret 1; }
@@ -1588,7 +1618,7 @@ test record__plain_encoding_rejects_overlapping_public_ranges {
 test record__empty_application_records_remain_protocol_correct {
     var key: [16]^u8;
     test_key(?key[0], 16);
-    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_open);
+    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     var iv4:       [4]u8;
     var sender:    Cipher;
     var receiver:  Cipher;
@@ -1621,7 +1651,7 @@ test record__tls_1_3_permits_the_complete_padding_envelope {
     var key: [16]^u8;
     test_key(?key[0], 16);
     var iv:        [12]u8;
-    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_open);
+    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     var sender:    Cipher;
     install(?sender, TLS13, algorithm, contracts.SecretBytes{data: ?key[0], len: 16},
         contracts.Bytes{data: ?iv[0], len: 12}, nil);
@@ -1655,7 +1685,7 @@ test record__bounds_and_exhaustion_reject_before_cryptographic_work {
     var key: [16]^u8;
     test_key(?key[0], 16);
     var iv12:      [12]u8;
-    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_open);
+    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     var cipher:    Cipher;
     install(?cipher, TLS13, algorithm, contracts.SecretBytes{data: ?key[0], len: 16},
         contracts.Bytes{data: ?iv12[0], len: 12}, nil);
@@ -1715,7 +1745,7 @@ test record__fragmented_ciphertext_and_output_retries_do_not_consume_state {
     var key: [16]^u8;
     test_key(?key[0], 16);
     var iv:        [12]u8;
-    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_open);
+    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     var sender:    Cipher;
     var receiver:  Cipher;
     install(?sender, TLS13, algorithm, contracts.SecretBytes{data: ?key[0], len: 16}, contracts.Bytes{data: ?iv[0], len: 12}, nil);
@@ -1756,7 +1786,7 @@ test record__authenticated_malformed_inners_and_leaky_providers_release_nothing 
     var key: [16]^u8;
     test_key(?key[0], 16);
     var iv:        [12]u8;
-    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_open);
+    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     var receiver:  Cipher;
     var wire:      [64]u8;
     var aad:       [5]u8;
@@ -1785,7 +1815,7 @@ test record__authenticated_malformed_inners_and_leaky_providers_release_nothing 
     val invalid: Opened = open(?receiver, ?wire[0], 22, contracts.SecretBuffer{data: ?plaintext[0], capacity: 8});
     if (invalid.error != tls_error.UNEXPECTED_MESSAGE || !receiver.failed || plaintext[0]:>u8 != 0) { ret 2; }
 
-    val rejecting: Aead = aead(AES_128_GCM, fake_seal, leaky_reject_open);
+    val rejecting: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, leaky_reject_open);
     install(?receiver, TLS13, rejecting, contracts.SecretBytes{data: ?key[0], len: 16}, contracts.Bytes{data: ?iv[0], len: 12}, nil);
     plaintext[0] = 0xaa;
     val rejected: Opened = open(?receiver, ?wire[0], 22, contracts.SecretBuffer{data: ?plaintext[0], capacity: 8});
@@ -1798,7 +1828,7 @@ test record__key_installation_and_provider_failures_are_transactional {
     var key: [16]^u8;
     test_key(?key[0], 16);
     var iv:        [12]u8;
-    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_open);
+    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     var cipher:    Cipher;
     if (!install(?cipher, TLS13, algorithm, contracts.SecretBytes{data: ?key[0], len: 16},
         contracts.Bytes{data: ?iv[0], len: 12}, nil)) { ret 1; }
@@ -1810,7 +1840,7 @@ test record__key_installation_and_provider_failures_are_transactional {
     if (install(?cipher, TLS13, algorithm, contracts.SecretBytes{data: ?key[0], len: 16},
         contracts.Bytes{data: ?iv[0], len: 4}, nil) || cipher.sequence != 7 || cipher.key[0]:>u8 != 1) { ret 3; }
 
-    val failing: Aead = aead(AES_128_GCM, short_seal, fake_open);
+    val failing: Aead = aead(AES_128_GCM, short_seal, fake_seal_public, fake_open);
     if (!install(?cipher, TLS13, failing, contracts.SecretBytes{data: ?key[0], len: 16},
         contracts.Bytes{data: ?iv[0], len: 12}, nil)) { ret 4; }
     var content: [1]^u8;
@@ -1876,7 +1906,7 @@ test record__providers_receive_exact_writable_regions {
         i         = i + 1;
     }
     var cipher:       Cipher;
-    val failing_seal: Aead = aead(AES_128_GCM, wide_fail_seal, fake_open);
+    val failing_seal: Aead = aead(AES_128_GCM, wide_fail_seal, fake_seal_public, fake_open);
     if (!install(?cipher, TLS13, failing_seal,
         contracts.SecretBytes{data: ?key[0], len: 16},
         contracts.Bytes{data: ?iv[0], len: 12}, nil)) { ret 1; }
@@ -1888,7 +1918,7 @@ test record__providers_receive_exact_writable_regions {
     if (sealed.error != tls_error.INTERNAL_ERROR || sealed.required != 23 ||
         observed_seal_capacity != 18 || output[23] != 0xcc) { ret 2; }
 
-    val producing: Aead = aead(AES_128_GCM, fake_seal, fake_open);
+    val producing: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     if (!install(?cipher, TLS13, producing,
         contracts.SecretBytes{data: ?key[0], len: 16},
         contracts.Bytes{data: ?iv[0], len: 12}, nil)) { ret 3; }
@@ -1897,7 +1927,7 @@ test record__providers_receive_exact_writable_regions {
         contracts.SecretBuffer{data: ?scratch[0], capacity: 4},
         contracts.Buffer{data: ?output[0], capacity: 32});
     if (good.error != tls_error.OK) { ret 4; }
-    val failing_open: Aead = aead(AES_128_GCM, fake_seal, wide_fail_open);
+    val failing_open: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, wide_fail_open);
     if (!install(?cipher, TLS13, failing_open,
         contracts.SecretBytes{data: ?key[0], len: 16},
         contracts.Bytes{data: ?iv[0], len: 12}, nil)) { ret 5; }
@@ -1944,7 +1974,7 @@ test record__secret_regions_reject_partial_and_cipher_ownership_aliases {
     var key: [16]^u8;
     test_key(?key[0], 16);
     var iv:        [12]u8;
-    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_open);
+    val algorithm: Aead = aead(AES_128_GCM, fake_seal, fake_seal_public, fake_open);
     var cipher:    Cipher;
     if (!install(?cipher, TLS13, algorithm,
         contracts.SecretBytes{data: ?key[0], len: 16},
@@ -2048,57 +2078,109 @@ test record__a_tls_1_2_initial_record_may_carry_a_lower_legacy_version {
     ret 0;
 }
 
-test record__seal_public_round_trips_and_overlap_checks_are_exact {
+test record__secret_overlap_checks_are_exact {
     var sec:     [16]^u8;
     var pub_buf: [16]u8;
     if (!secret_overlap(?sec[0], 8, ?sec[7], 8) || secret_overlap(?sec[0], 8, ?sec[8], 8)) {
         ret 1;
     }
     if (secret_public_overlap(?sec[0], 16, ?pub_buf[0], 16)) { ret 2; }
-    var key: [16]^u8;
-    var iv:  [12]u8;
-    var i:   usize = 0;
-    for (i < 16) {
-        key[i] = (i + 1)::u8;
-        i      = i + 1;
+    ret 0;
+}
+
+# whether a public payload seals to the record a secret copy of it does
+#[testing]
+fun public_seals_alike(protocol: Protocol, algorithm: Aead, length: usize) bool {
+    var key: [32]^u8;
+    test_key(?key[0], 32);
+    var iv:         [12]u8                = [12]u8{3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+    val secret_key: contracts.SecretBytes = contracts.SecretBytes{data: ?key[0], len: algorithm.key_size};
+    # tls 1.2 aes-gcm sends the rest of its nonce with the record
+    var iv_length: usize = 12;
+    if (protocol == TLS12 && algorithm.kind != CHACHA20_POLY1305) { iv_length = 4; }
+    val public_iv:      contracts.Bytes  = contracts.Bytes{data: ?iv[0], len: iv_length};
+    var first_context:  aes_gcm.Context;
+    var second_context: aes_gcm.Context;
+    var first_lent:     *aes_gcm.Context = nil;
+    var second_lent:    *aes_gcm.Context = nil;
+    if (keyed(algorithm)) {
+        first_lent  = ?first_context;
+        second_lent = ?second_context;
     }
-    i = 0;
-    for (i < 12) {
-        iv[i] = (i + 3)::u8;
-        i     = i + 1;
+    var first:  Cipher;
+    var second: Cipher;
+    if (!install(?first, protocol, algorithm, secret_key, public_iv, first_lent) ||
+        !install(?second, protocol, algorithm, secret_key, public_iv, second_lent)) { ret false; }
+
+    var plain:   [100]u8;
+    var hidden:  [100]^u8;
+    var scratch: [101]^u8;
+    var i:       usize = 0;
+    for (i < length) {
+        plain[i]  = (i * 3 + 7)::u8;
+        hidden[i] = plain[i];
+        i         = i + 1;
     }
-    var wctx:   aes_gcm.Context;
-    var rctx:   aes_gcm.Context;
-    var writer: Cipher;
-    var reader: Cipher;
-    if (!install(?writer, TLS13, aes_128_gcm(), contracts.SecretBytes{data: ?key[0], len: 16},
-        contracts.Bytes{data: ?iv[0], len: 12}, ?wctx) ||
-        !install(?reader, TLS13, aes_128_gcm(), contracts.SecretBytes{data: ?key[0], len: 16},
-        contracts.Bytes{data: ?iv[0], len: 12}, ?rctx)) { ret 3; }
-    var plain: [67]u8;
-    i = 0;
-    for (i < 67) {
-        plain[i] = (i * 3 + 7)::u8;
-        i        = i + 1;
+
+    # twice, so the sequence each one leaves is compared as well
+    var round: usize = 0;
+    for (round < 2) {
+        var expected: [160]u8;
+        var actual:   [160]u8;
+        val copied:   Sealed = seal(?first, APPLICATION_DATA, contracts.SecretBytes{data: ?hidden[0], len: length}, 0,
+            contracts.SecretBuffer{data: ?scratch[0], capacity: 101}, contracts.Buffer{data: ?expected[0], capacity: 160});
+        val direct: Sealed = seal_public(?second, APPLICATION_DATA, contracts.Bytes{data: ?plain[0], len: length},
+            contracts.Buffer{data: ?actual[0], capacity: 160});
+        if (copied.error != tls_error.OK || direct.error != tls_error.OK ||
+            copied.written != direct.written) { ret false; }
+        i = 0;
+        for (i < copied.written) {
+            if (expected[i] != actual[i]) { ret false; }
+            i = i + 1;
+        }
+        round = round + 1;
     }
-    var scratch: [68]^u8;
-    var wire:    [128]u8;
-    val sealed:  Sealed = seal_public(?writer, APPLICATION_DATA,
-        contracts.Bytes{data: ?plain[0], len: 67}, 0,
-        contracts.SecretBuffer{data: ?scratch[0], capacity: 68},
-        contracts.Buffer{data: ?wire[0], capacity: 128});
-    if (sealed.error != tls_error.OK || sealed.written != 5 + 68 + 16) { ret 4; }
-    var out:    [128]^u8;
-    val opened: Opened = open(?reader, ?wire[0], sealed.written,
-        contracts.SecretBuffer{data: ?out[0], capacity: 128});
-    if (opened.status != PARSE_READY || opened.error != tls_error.OK ||
-        opened.content_type != APPLICATION_DATA || opened.written != 67) { ret 5; }
-    i = 0;
-    for (i < 67) {
-        if (out[i]:>u8 != plain[i]) { ret 6; }
+    destroy(?first);
+    destroy(?second);
+    ret true;
+}
+
+test record__a_public_payload_seals_to_the_record_a_secret_copy_does {
+    val lengths: [6]usize = [6]usize{0, 1, 15, 16, 67, 100};
+    var i:       usize    = 0;
+    for (i < 6) {
+        if (!public_seals_alike(TLS13, aes_128_gcm(), lengths[i]))       { ret 1; }
+        if (!public_seals_alike(TLS13, aes_256_gcm(), lengths[i]))       { ret 2; }
+        if (!public_seals_alike(TLS13, chacha20_poly1305(), lengths[i])) { ret 3; }
+        if (!public_seals_alike(TLS12, aes_128_gcm(), lengths[i]))       { ret 4; }
+        if (!public_seals_alike(TLS12, chacha20_poly1305(), lengths[i])) { ret 5; }
         i = i + 1;
     }
-    destroy(?writer);
-    destroy(?reader);
+    ret 0;
+}
+
+test record__a_public_seal_refuses_overlap_and_wipes_what_a_failed_one_wrote {
+    var key: [16]^u8;
+    test_key(?key[0], 16);
+    var iv:     [12]u8;
+    var cipher: Cipher;
+    if (!install(?cipher, TLS13, aead(AES_128_GCM, fake_seal, wide_fail_seal_public, fake_open),
+        contracts.SecretBytes{data: ?key[0], len: 16}, contracts.Bytes{data: ?iv[0], len: 12}, nil)) { ret 1; }
+
+    var memory: [64]u8;
+    val inside: Sealed = seal_public(?cipher, APPLICATION_DATA, contracts.Bytes{data: ?memory[20], len: 4},
+        contracts.Buffer{data: ?memory[0], capacity: 64});
+    if (inside.error != tls_error.RESOURCE_LIMIT || cipher.failed) { ret 2; }
+
+    var content: [4]u8;
+    val failed:  Sealed = seal_public(?cipher, APPLICATION_DATA, contracts.Bytes{data: ?content[0], len: 4},
+        contracts.Buffer{data: ?memory[0], capacity: 64});
+    if (failed.error != tls_error.INTERNAL_ERROR || !cipher.failed) { ret 3; }
+    var i: usize = 0;
+    for (i < 64) {
+        if (memory[i] != 0) { ret 4; }
+        i = i + 1;
+    }
+    destroy(?cipher);
     ret 0;
 }

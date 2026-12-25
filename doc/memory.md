@@ -30,7 +30,7 @@ holds no buffer at all.
 | `client.init`, `server.init`, `server.init_with_credential_selector` | `Lease` | handshake input, output, retained ClientHello, QUIC peer parameters |
 | `tls12.connection.init_client`, `init_server` | `Lease` | handshake input, output, retained ClientHello |
 | `tls13.established` (seeded by the engine) | the engine's `Lease` | one NewSessionTicket being assembled |
-| `stream.init_*`, `connect*`, `serve*` | `Lease` and `SecretLease` | wire input and output, opened plaintext, sealing scratch, one context per keyed traffic direction |
+| `stream.init_*`, `connect*`, `serve*` | `Lease` and `SecretLease` | wire input and output, opened plaintext, one context per keyed traffic direction |
 | `session.keyring_init` | `SecretLease` | one context per live ticket key |
 
 ## Class shape

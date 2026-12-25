@@ -121,7 +121,6 @@ pub rec Stream {
     wire_in:  buffer.Region;
     wire_out: buffer.Region;
     opened:   buffer.SecretRegion;
-    sealing:  buffer.SecretRegion;
     # bytes a record header says the next read must hold
     wire_needed: usize;
     # a handshake message the engine could not take for want of memory, kept
@@ -618,15 +617,14 @@ fun land_region(stream: *Stream, kind: transport.ActionKind) {
     }
 }
 
-# a refusal to wait parks the lane for memory, giving back a record region it
-# reserved but could not fill; any other refusal fails it. either way the
+# a refusal to wait parks the lane for memory, giving back a record region too
+# small for the record; any other refusal fails it. either way the
 # caller has nothing more to do this round
 fun refused(stream: *Stream, lane: *Lane, outcome: buffer.Outcome) bool {
     if (outcome == buffer.WAIT) {
         if (stream.wire_output_len == 0 && !stream.wire_out.flying) {
             buffer.release(stream.memory, ?stream.wire_out, 0);
         }
-        buffer.secret_release(stream.secrets, ?stream.sealing);
         ret park(stream, lane, PARK_MEMORY);
     }
     ret finish(stream, lane, error.RESOURCE_LIMIT, false);
@@ -661,12 +659,11 @@ fun release_idle(stream: *Stream) {
         buffer.release(stream.memory, ?stream.wire_out, 0);
     }
     if (stream.plaintext_len == 0) { buffer.secret_release(stream.secrets, ?stream.opened); }
-    buffer.secret_release(stream.secrets, ?stream.sealing);
 }
 
 # seal or encode one record into wire_out, after any this lane already put
-# there. the caller has reserved wire_out, and the sealing scratch under a
-# cipher. content never lives in the stream past this call
+# there. the caller has reserved wire_out. content never lives in the stream
+# past this call
 fun append_record(stream: *Stream, lane: *Lane, content_type: record.ContentType,
     content: contracts.Bytes) bool {
     val wire: contracts.Buffer = contracts.Buffer{
@@ -676,8 +673,7 @@ fun append_record(stream: *Stream, lane: *Lane, content_type: record.ContentType
 
     var sealed: record.Sealed;
     if (stream.write_cipher.installed) {
-        sealed = record.seal_public(?stream.write_cipher, content_type, content, 0,
-            contracts.SecretBuffer{data: stream.sealing.data, capacity: content.len + 1}, wire);
+        sealed = record.seal_public(?stream.write_cipher, content_type, content, wire);
     }
     or { sealed = record.encode_plain(content_type, stream_protocol(stream), content, wire); }
 
@@ -686,13 +682,6 @@ fun append_record(stream: *Stream, lane: *Lane, content_type: record.ContentType
     stream.wire_output_len = stream.wire_output_len + sealed.written;
     stream.sender          = lane_id(stream, lane);
     ret true;
-}
-
-# the scratch one record of this much content is sealed in, which only a cipher
-# needs
-fun reserve_sealing(stream: *Stream, content: usize) buffer.Outcome {
-    if (!stream.write_cipher.installed) { ret buffer.HELD; }
-    ret buffer.secret_reserve(stream.secrets, ?stream.sealing, content + 1, 0);
 }
 
 # put one record in a free wire_out for the lane
@@ -705,13 +694,8 @@ fun prepare_record(stream: *Stream, lane: *Lane, content_type: record.ContentTyp
     }
     val out: buffer.Outcome = buffer.reserve(stream.memory, ?stream.wire_out,
         wire_bytes(content.len), 0);
-    if (out != buffer.HELD) { ret out; }
-    val room: buffer.Outcome = reserve_sealing(stream, content.len);
-    if (room != buffer.HELD) { ret room; }
-
-    val sealed: bool = append_record(stream, lane, content_type, content);
-    buffer.secret_release(stream.secrets, ?stream.sealing);
-    if (!sealed) { ret buffer.FAIL; }
+    if (out != buffer.HELD)                                  { ret out; }
+    if (!append_record(stream, lane, content_type, content)) { ret buffer.FAIL; }
     ret buffer.HELD;
 }
 
@@ -735,9 +719,6 @@ fun prepare_application_records(stream: *Stream, lane: *Lane) buffer.Outcome {
     var one:  usize = left;
     if (one > stream.send_record_plaintext) { one = stream.send_record_plaintext; }
 
-    # what one record cannot go without comes first, so a batch never takes it
-    val room: buffer.Outcome = reserve_sealing(stream, one);
-    if (room != buffer.HELD) { ret room; }
     var amount: usize = left;
     if (amount > one * stream.send_records) { amount = one * stream.send_records; }
     if (amount == one || !buffer.try_reserve(stream.memory, ?stream.wire_out,
@@ -759,7 +740,6 @@ fun prepare_application_records(stream: *Stream, lane: *Lane) buffer.Outcome {
         })) { brk; }
         sealed = sealed + chunk;
     }
-    buffer.secret_release(stream.secrets, ?stream.sealing);
     if (sealed == 0) { ret buffer.FAIL; }
     stream.application_chunk = sealed;
     ret buffer.HELD;
@@ -1402,7 +1382,6 @@ fun init_inner(stream: *Stream, role: engine.Role,
     stream.wire_in                = buffer.empty();
     stream.wire_out               = buffer.empty();
     stream.opened                 = buffer.secret_empty();
-    stream.sealing                = buffer.secret_empty();
     stream.wire_needed            = 0;
     stream.holding                = false;
     stream.held_length            = 0;
@@ -1929,8 +1908,7 @@ fun destroy_inner(stream: *Stream) bool {
     stream.holding = false;
     if (!buffer.release(stream.memory, ?stream.wire_in, stream.wire_input_len) ||
         !buffer.release(stream.memory, ?stream.wire_out, stream.wire_output_len) ||
-        !buffer.secret_release(stream.secrets, ?stream.opened) ||
-        !buffer.secret_release(stream.secrets, ?stream.sealing)) { ret false; }
+        !buffer.secret_release(stream.secrets, ?stream.opened)) { ret false; }
     stream.wire_input_len   = 0;
     stream.wire_input_read  = 0;
     stream.wire_output_len  = 0;
