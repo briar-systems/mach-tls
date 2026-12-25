@@ -1072,6 +1072,7 @@ fun build_extensions(client: *Handshake, output: *u8, capacity: usize) usize {
     if (client.record_limit_offered)                              { required = required + 6; }
     if (client.cookie_len != 0)                                   { required = required + 4 + client.cookie_len; }
     if (client.extra.kind != 0)                                   { required = required + 4 + client.extra.data.len; }
+    if (client.sessions != nil)                                   { required = required + 6; }
     if (output == nil || capacity < required || required > 65535) { ret 0; }
 
     var offset: usize = 0;
@@ -1143,13 +1144,14 @@ fun build_extensions(client: *Handshake, output: *u8, capacity: usize) usize {
     if (client.extra.kind != 0) {
         offset = put_extension(output, offset, client.extra.kind, client.extra.data);
     }
-    if (client.offering_psk) {
-        var modes: [2]u8;
-        modes[0] = 1;
-        modes[1] = 1;
-        offset   = put_extension(output, offset,
-            extensions.PSK_KEY_EXCHANGE_MODES,
+    # rfc 8446 4.2.9: the modes also say which tickets the server may send, so a
+    # client that keeps tickets names them before it has one to offer
+    if (client.sessions != nil) {
+        var modes: [2]u8 = [2]u8{1, 1};
+        offset = put_extension(output, offset, extensions.PSK_KEY_EXCHANGE_MODES,
             contracts.Bytes{data: ?modes[0], len: 2});
+    }
+    if (client.offering_psk) {
         val identity_len: usize = client.offered_ticket.identity_len;
         val binder_len:   usize = key_schedule.hash_size(
             key_schedule.algorithm_for_suite(client.offered_ticket.suite));
