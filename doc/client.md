@@ -98,7 +98,8 @@ The client implements these state transitions:
 3. ServerHello and handshake traffic-secret publication after the shared secret
    and transcript are committed.
 4. EncryptedExtensions with exact ALPN validation and optional retained peer
-   parameters.
+   parameters. A server that selects no protocol is taken with none selected,
+   unless `require_alpn` is set or the client carries QUIC parameters.
 5. Optional CertificateRequest, authenticated certificate path and server name,
    CertificateVerify, and Finished.
 6. Client authentication flight when requested, client Finished, application

@@ -666,6 +666,7 @@ fun configuration_equal(first: config.ClientConfig,
     ret first.server_name.data == second.server_name.data &&
         first.server_name.len == second.server_name.len &&
         first.alpn == second.alpn && first.alpn_len == second.alpn_len &&
+        first.require_alpn == second.require_alpn &&
         first.trust == second.trust && first.versions == second.versions &&
         first.version_len == second.version_len &&
         first.suites == second.suites && first.suite_len == second.suite_len &&
@@ -1604,7 +1605,8 @@ fun handle_encrypted_extensions(client: *Handshake, frame: contracts.Bytes,
             ret error.UNSUPPORTED_EXTENSION;
         }
     }
-    if (!alpn_seen)                               { ret error.NO_APPLICATION_PROTOCOL; }
+    if (!alpn_seen && (client.config.require_alpn ||
+        client.peer_extension == QUIC_TRANSPORT_PARAMETERS)) { ret error.NO_APPLICATION_PROTOCOL; }
     if (client.peer_extension != 0 && !peer_seen) { ret error.MISSING_EXTENSION; }
     client.record_limit_seen = record_limit_seen;
     failure                  = transcript.update_frame(?client.transcript, frame);
