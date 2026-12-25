@@ -500,16 +500,24 @@ fun ticket_room(core: *Established, data: *u8, length: usize) usize {
     ret needed;
 }
 
-# hold the room data's tickets need before any of it is absorbed
+# hold the room data's tickets need until all of it is absorbed
 fun reserve_tickets(core: *Established, data: *u8, length: usize) buffer.Outcome {
     val needed: usize = ticket_room(core, data, length);
     if (needed == 0) { ret buffer.HELD; }
     ret buffer.reserve(core.memory, ?core.ticket, needed, core.input_len);
 }
 
-# consume post-handshake bytes; a key update must end its record, so nothing
-# may follow the message that produced events
+# consume post-handshake bytes for which reserve_tickets holds the room, and give
+# that back unless a ticket is still half there
 fun absorb(core: *Established, data: *u8, length: usize) error.Error {
+    val failure: error.Error = take_messages(core, data, length);
+    if (core.input_len == 0) { buffer.release(core.memory, ?core.ticket, core.ticket.chunk.bytes); }
+    ret failure;
+}
+
+# process each message data completes. a key update must end its record, so
+# nothing may follow the message that produced events
+fun take_messages(core: *Established, data: *u8, length: usize) error.Error {
     var at: usize = 0;
     for (at < length) {
         if (pending(core)) { ret error.UNEXPECTED_MESSAGE; }
@@ -569,7 +577,6 @@ fun absorb(core: *Established, data: *u8, length: usize) error.Error {
             val failure: error.Error = process(core, core.ticket.chunk.data, core.input_len);
             core.input_len   = 0;
             core.partial_len = 0;
-            buffer.release(core.memory, ?core.ticket, core.ticket.chunk.bytes);
             if (failure != error.OK) { ret failure; }
         }
         if (core.partial_len::usize == handshake.HEADER_SIZE &&
@@ -1048,6 +1055,44 @@ test established__a_client_with_a_store_retains_a_split_ticket {
     session.client_store_destroy(?store);
     if (!destroy(?core) || core.resumption.active) { ret 6; }
     if (!pool.destroy(?harness))                   { ret 7; }
+    ret 0;
+}
+
+# servers send several at once, and a record may end anywhere in them
+test established__tickets_that_arrive_together_are_all_retained {
+    var send:       key_schedule.Secret = test_secret(9);
+    var receive:    key_schedule.Secret = test_secret(10);
+    var resumption: key_schedule.Secret = test_secret(11);
+    var store:      session.ClientStore;
+    if (!session.client_store_init(?store)) { ret 1; }
+    var harness: pool.Harness;
+    if (!pool.make(?harness, 1 << 20, 1 << 20)) { ret 2; }
+    var seed: Seed = test_seed(engine.CLIENT);
+    seed.sessions = ?store;
+    var core: Established = empty();
+    if (!begin(?core, seed, ?send, ?receive, ?resumption, nil,
+        pool.lease(?harness))) { ret 3; }
+
+    # the second is longer than the first
+    var tickets: [46]u8 = [46]u8{handshake.NEW_SESSION_TICKET, 0, 0, 18,
+        0, 0, 0, 60, 1, 2, 3, 4, 1, 7, 0, 4, 't', 'i', 'c', 'k', 0, 0,
+        handshake.NEW_SESSION_TICKET, 0, 0, 20,
+        0, 0, 0, 60, 1, 2, 3, 4, 1, 8, 0, 6, 't', 'i', 'c', 'k', 'e', 't', 0, 0};
+    if (ingest(?core, engine.APPLICATION, ?tickets[0], 46).status != engine.MORE
+        || session.client_store_count(?store) != 2 || pool.held(?harness) != 0) { ret 4; }
+
+    # wherever the bytes are cut
+    var cut: usize = 1;
+    for (cut < 46) {
+        session.client_store_destroy(?store);
+        if (!session.client_store_init(?store)
+            || ingest(?core, engine.APPLICATION, ?tickets[0], cut).status != engine.MORE
+            || ingest(?core, engine.APPLICATION, ?tickets[cut], 46 - cut).status != engine.MORE
+            || session.client_store_count(?store) != 2 || pool.held(?harness) != 0) { ret 5; }
+        cut = cut + 1;
+    }
+    session.client_store_destroy(?store);
+    if (!destroy(?core) || !pool.destroy(?harness)) { ret 6; }
     ret 0;
 }
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A client that keeps tickets takes all that arrive in one record, or in one piece of a QUIC stream (#207). The second was written to memory given back already, at address 0, so a server that sent two together crashed the client. A client without `ClientConfig.sessions` was not affected.
+
 ## [0.21.2] - 2026-12-25
 
 ### Changed
