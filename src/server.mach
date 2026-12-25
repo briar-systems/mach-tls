@@ -3206,7 +3206,10 @@ fun exchange(local: *Handshake, peer: *client.Handshake) i64 {
             if (event.kind == engine.CRYPTO) {
                 val fed: engine.Result = client.ingest(peer, event.level,
                     event.data.data, event.data.len);
-                if (fed.status == engine.FAILED) { ret 100; }
+                if (fed.status == engine.FAILED) {
+                    complete_event(local, event.token, true);
+                    ret 100;
+                }
             }
             if (!complete_event(local, event.token, true)) { ret 101; }
         }
@@ -3216,7 +3219,10 @@ fun exchange(local: *Handshake, peer: *client.Handshake) i64 {
             if (peer_event.kind == engine.CRYPTO) {
                 val fed: engine.Result = ingest(local, peer_event.level,
                     peer_event.data.data, peer_event.data.len);
-                if (fed.status == engine.FAILED) { ret 102; }
+                if (fed.status == engine.FAILED) {
+                    client.complete_event(peer, peer_event.token, true);
+                    ret 102;
+                }
             }
             if (!client.complete_event(peer, peer_event.token, true)) { ret 103; }
         }
@@ -5133,5 +5139,50 @@ test server__transient_selector_leases_its_store_before_retirement {
         contracts.INVALID_STATE || keys.private_dnit(?key) != contracts.OK) {
         ret 7;
     }
+    ret 0;
+}
+
+test server__one_without_alpn_is_taken_unless_that_is_required {
+    var owner: secret.Allocator = system_allocator.make();
+    val now:   clock.Moment     = clock.at(1800000000, 1800000000);
+    if (!resume_configure(session.REPLAY_PERMISSIVE, 1, ?owner, now)) { ret 1; }
+    resume_listener.alpn_len     = 0;
+    resume_listener.require_alpn = false;
+    var listener_engine: Handshake;
+    var dialer_engine:   client.Handshake;
+
+    # once in full and once resumed
+    var round: usize = 0;
+    for (round < 2) {
+        if (resume_connect(?listener_engine, ?dialer_engine, now) != 0 ||
+            pump_post(?listener_engine, ?dialer_engine) != 0) { ret 2; }
+        if (client.snapshot(?dialer_engine).selected_alpn.len != 0 ||
+            snapshot(?listener_engine).resumed != (round == 1)) { ret 3; }
+        if (!destroy(?listener_engine) || !client.destroy(?dialer_engine)) { ret 4; }
+        round = round + 1;
+    }
+
+    resume_dialer.require_alpn = true;
+    if (resume_connect(?listener_engine, ?dialer_engine, now) == 0 ||
+        client.snapshot(?dialer_engine).error != error.NO_APPLICATION_PROTOCOL) { ret 5; }
+    if (!destroy(?listener_engine) || !client.destroy(?dialer_engine)) { ret 6; }
+    resume_dialer.require_alpn = false;
+
+    # quic requires it by itself
+    var parameters: [2]u8 = [2]u8{0x01, 0x02};
+    var extra:      ExtraExtension;
+    extra.kind = client.QUIC_TRANSPORT_PARAMETERS;
+    extra.data = contracts.Bytes{data: ?parameters[0], len: 2};
+    var client_extra: client.ExtraExtension;
+    client_extra.kind = client.QUIC_TRANSPORT_PARAMETERS;
+    client_extra.data = contracts.Bytes{data: ?parameters[0], len: 2};
+    if (!init(?listener_engine, ?resume_listener, pool.shared(), extra, client.QUIC_TRANSPORT_PARAMETERS) ||
+        !client.init(?dialer_engine, ?resume_dialer, pool.shared(), client_extra, client.QUIC_TRANSPORT_PARAMETERS) ||
+        start_moment(?listener_engine, now).status != engine.OK ||
+        client_start_moment(?dialer_engine, now).status != engine.OK) { ret 7; }
+    if (exchange(?listener_engine, ?dialer_engine) == 0 ||
+        client.snapshot(?dialer_engine).error != error.NO_APPLICATION_PROTOCOL) { ret 8; }
+    if (!destroy(?listener_engine) || !client.destroy(?dialer_engine)) { ret 9; }
+    if (release_resume() != 0)                                         { ret 10; }
     ret 0;
 }

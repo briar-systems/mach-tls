@@ -1162,7 +1162,8 @@ fun configured_group(value: *Handshake, curve: u16) bool {
 fun record_alpn(value: *Handshake, list: extensions.List) error.Error {
     var item: extensions.Extension;
     if (!extensions.find(list, extensions.APPLICATION_LAYER_PROTOCOL, ?item)) {
-        ret error.NO_APPLICATION_PROTOCOL;
+        if (value.client_config.require_alpn) { ret error.NO_APPLICATION_PROTOCOL; }
+        ret error.OK;
     }
     if (item.len < 4) { ret error.DECODE_ERROR; }
     val length: usize = item.data[2]::usize;
@@ -3145,5 +3146,36 @@ test tls12_connection__a_second_hello_is_never_a_renegotiation {
     var retired: *credentials.Generation = nil;
     credentials.retire_store(?loopback_store, ?retired);
     if (keys.private_dnit(?loopback_key) != contracts.OK) { ret 9; }
+    ret 0;
+}
+
+test tls12_connection__a_server_without_alpn_is_taken_unless_it_is_required {
+    var owner: secret.Allocator = system_allocator.make();
+    if (!loopback_configure(false, ?owner)) { ret 1; }
+    loopback_server_config.alpn_len     = 0;
+    loopback_server_config.require_alpn = false;
+    var dialer:   Handshake;
+    var listener: Handshake;
+    if (!init_client(?dialer, ?loopback_client_config, pool.shared()) ||
+        !init_server(?listener, ?loopback_server_config, pool.shared()) ||
+        start_at(?listener, 1800000000).status != engine.OK ||
+        start_at(?dialer, 1800000000).status != engine.OK) { ret 2; }
+    if (exchange(?dialer, ?listener) != 0 ||
+        snapshot(?dialer).status != engine.COMPLETE ||
+        snapshot(?dialer).selected_alpn.len != 0) { ret 3; }
+    if (!destroy(?dialer) || !destroy(?listener)) { ret 4; }
+
+    loopback_client_config.require_alpn = true;
+    if (!init_client(?dialer, ?loopback_client_config, pool.shared()) ||
+        !init_server(?listener, ?loopback_server_config, pool.shared()) ||
+        start_at(?listener, 1800000000).status != engine.OK ||
+        start_at(?dialer, 1800000000).status != engine.OK) { ret 5; }
+    if (exchange(?dialer, ?listener) == 0 ||
+        snapshot(?dialer).error != error.NO_APPLICATION_PROTOCOL) { ret 6; }
+    if (!destroy(?dialer) || !destroy(?listener)) { ret 7; }
+
+    var retired: *credentials.Generation = nil;
+    credentials.retire_store(?loopback_store, ?retired);
+    if (keys.private_dnit(?loopback_key) != contracts.OK) { ret 8; }
     ret 0;
 }

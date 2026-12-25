@@ -38,9 +38,13 @@ pub rec Limits {
 }
 
 pub rec ClientConfig {
-    server_name:          contracts.Bytes;
-    alpn:                 *ProtocolName;
-    alpn_len:             usize;
+    server_name: contracts.Bytes;
+    alpn:        *ProtocolName;
+    alpn_len:    usize;
+    # refuse a server that selects none of them. one that does not use alpn is
+    # otherwise taken, with nothing selected (rfc 7301 section 3.1). over quic a
+    # server always has to select (rfc 9001 section 8.1)
+    require_alpn:         bool;
     trust:                *cert.TrustStore;
     versions:             *u16;
     version_len:          usize;
