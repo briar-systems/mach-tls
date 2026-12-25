@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-24
+
 ### Changed
 
 - An operation no longer searches the runtime's and the driver's tables for the buffers it brings (#195). `begin_on`, `begin_action`, `accept` and the unpinned submissions check them against each other, the transport and its context. `valid`, `pin`, `make_tcp`, `state_overlaps` and a stream's `init` search as before, so the records a stream keeps are still checked when it is made. The cost of a read or write no longer grows with the number of connections.
