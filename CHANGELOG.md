@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-25
+
 ### Fixed
 
 - A client takes a server that answers without ALPN, with nothing selected, where it ended the handshake (#188). `ClientConfig.require_alpn` refuses such a server, and a client with QUIC transport parameters always does.
