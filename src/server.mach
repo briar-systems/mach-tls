@@ -4225,6 +4225,35 @@ fun secrets_match(local: *Handshake, peer: *client.Handshake, server_send: bool)
     ret true;
 }
 
+# whether the first hello of the resume dialer names psk_dhe_ke. 0 is no, 1 is
+# yes and anything else a failure
+#[testing]
+fun first_hello_takes_tickets() i64 {
+    var dialer: client.Handshake;
+    var extra:  client.ExtraExtension;
+    if (!client.init(?dialer, ?resume_dialer, pool.shared(), extra, 0) ||
+        client_start_moment(?dialer, clock.at(1800000000, 1800000000)).status != engine.OK) { ret 2; }
+    var event: engine.Event;
+    if (!client.next_event(?dialer, ?event) || event.kind != engine.CRYPTO) { ret 3; }
+    var message: handshake.Message;
+    if (handshake.parse(event.data.data, event.data.len, 4096, ?message).status != handshake.COMPLETE) { ret 4; }
+    var hello: codec.ClientHello;
+    if (codec.decode_client_hello(?message, false, ?hello) != error.OK) { ret 5; }
+    var named: i64 = 0;
+    if (offered_psk_dhe(?hello))                                                        { named = 1; }
+    if (!client.complete_event(?dialer, event.token, true) || !client.destroy(?dialer)) { ret 6; }
+    ret named;
+}
+
+test session__a_client_that_keeps_tickets_says_so_before_it_has_one {
+    var owner: secret.Allocator = system_allocator.make();
+    if (!resume_configure(session.REPLAY_PERMISSIVE, 1, ?owner, clock.at(1800000000, 1800000000))) { ret 1; }
+    if (first_hello_takes_tickets() != 1)                                                          { ret 2; }
+    resume_dialer.sessions = nil;
+    if (first_hello_takes_tickets() != 0) { ret 3; }
+    ret 0;
+}
+
 test session__a_ticket_resumes_one_connection_and_a_key_update_rekeys_it {
     var owner: secret.Allocator = system_allocator.make();
     if (!resume_configure(session.REPLAY_PERMISSIVE, 2, ?owner, clock.at(1800000000, 1800000000))) {
