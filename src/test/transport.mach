@@ -675,7 +675,6 @@ fun make_leased_stream(value: *stream.Stream, core: *client.Handshake,
     value.wire_in                  = buffer.empty();
     value.wire_out                 = buffer.empty();
     value.opened                   = buffer.secret_empty();
-    value.sealing                  = buffer.secret_empty();
     var key: [16]^u8;
     var iv:  [12]u8;
     var i:   usize = 0;
@@ -869,10 +868,9 @@ test stream__connect_rolls_back_every_retained_borrow_before_rejecting {
     if (secure.lower.owner != nil)        { ret 33; }
     if (secure.memory.source != nil || secure.client != nil ||
         secure.role != 0) { ret 34; }
-    if (secure.wire_in.held || secure.wire_out.held || secure.opened.held ||
-        secure.sealing.held) { ret 35; }
-    if (!client.destroy(?core_b)) { ret 36; }
-    if (stream.destroy(?secure))  { ret 37; }
+    if (secure.wire_in.held || secure.wire_out.held || secure.opened.held) { ret 35; }
+    if (!client.destroy(?core_b))                                          { ret 36; }
+    if (stream.destroy(?secure))                                           { ret 37; }
     if (!operation_ok(cancel.dnit(?scope)) ||
         !runtime_closed(io_runtime.close(?runtime)) ||
         !runtime_ok(io_runtime.dnit(?runtime))) { ret 4; }
@@ -1259,10 +1257,9 @@ test stream__a_write_that_waits_for_memory_parks_and_resumes_where_it_stopped {
     var application: [3]u8 = [3]u8{1, 2, 3};
     if (!stream.write(?secure, ?scope, transport.Token{index: 40, generation: 1},
         ?application[0], 3, 70)) { ret 5; }
-    if (!parked(?secure, ?transport_state, 0, 0) || secure.wire_output_len != 0 ||
-        secure.sealing.held) { ret 6; }
-    if (!resumed(?runtime, ?secure))                                { ret 7; }
-    if (transport_state.writes != 1 || secure.wire_output_len <= 3) { ret 8; }
+    if (!parked(?secure, ?transport_state, 0, 0) || secure.wire_output_len != 0) { ret 6; }
+    if (!resumed(?runtime, ?secure))                                             { ret 7; }
+    if (transport_state.writes != 1 || secure.wire_output_len <= 3)              { ret 8; }
     var completion: io_runtime.Completion;
     if (!runtime_ok(io_runtime.complete(?runtime, live(?secure).lower_token,
         secure.wire_output_len, 0, false)) || !take_one(?runtime, ?completion) ||
@@ -1359,9 +1356,9 @@ test stream__a_batch_seals_several_records_into_one_write {
 }
 
 test stream__a_batch_the_budget_refuses_goes_out_in_the_buffer_for_one_record {
-    # room for one record, the scratch it is sealed in and both contexts. the
-    # first record goes alone, and the short last one fits beside the second
-    val budget:  usize = 2 * record.CONTEXT_SIZE + 2 * 17408;
+    # room for one record and both contexts. the first record goes alone, and the
+    # short last one fits beside the second
+    val budget:  usize = 2 * record.CONTEXT_SIZE + 17408;
     var runtime: io_runtime.Runtime;
     if (!make_runtime(?runtime, 16) || !pool.make(?parked_harness, 1 << 20, budget)) { ret 1; }
     var scope: cancel.Scope;
@@ -1495,7 +1492,7 @@ test stream__cancelling_an_operation_parked_for_memory_settles_it_as_cancelled {
         cancelled.application_bytes != 0 || live_lane(?secure).pending_action != 0) { ret 7; }
     # nothing was sealed, so the stream is still usable, and a late resume is ignored
     if (secure.state != stream.OPEN || stream.resume(?secure) ||
-        secure.wire_out.held || secure.sealing.held) { ret 8; }
+        secure.wire_out.held) { ret 8; }
     if (!settle(?secure) || !operation_ok(cancel.dnit(?scope))) { ret 9; }
 
     # a read parked the same way ends the same way
@@ -2145,7 +2142,7 @@ test stream__a_failed_stream_closes_over_a_read_in_flight_and_still_accounts_it 
     ret 0;
 }
 
-test stream__a_read_owing_a_record_and_a_write_short_of_memory_do_not_deadlock {
+test stream__a_record_the_read_owes_goes_out_once_behind_a_write {
     var runtime: io_runtime.Runtime;
     if (!make_runtime(?runtime, 16) || !parked_setup()) { ret 1; }
     var writes: cancel.Scope;
@@ -2173,36 +2170,30 @@ test stream__a_read_owing_a_record_and_a_write_short_of_memory_do_not_deadlock {
         !step(?runtime, ?secure)) { ret 5; }
     if (secure.reading.park != stream.PARK_PEER || !secure.core_event_sending ||
         secure.sender != stream.WRITE_LANE) { ret 6; }
-    # the write's record lands, and the owed record then finds no memory
+    # the write's record lands, and the write sends the owed one in the buffer it
+    # still holds, so a pool with nothing left does not stop it
     pool.squeeze(?parked_squeeze);
     if (!runtime_ok(io_runtime.complete(?runtime, secure.writing.operation.lower_token,
         secure.wire_output_len, 0, false)) || !step(?runtime, ?secure)) { ret 7; }
-    if (secure.writing.park != stream.PARK_MEMORY ||
-        transport.snapshot(?secure.writing.operation).application_bytes != 3) { ret 8; }
-    # the woken read tries the record too, and parks for memory beside the write
-    if (!step(?runtime, ?secure) || secure.reading.park != stream.PARK_MEMORY) { ret 9; }
-    pool.relax(?parked_squeeze);
-    if (!stream.resume(?secure) || !step(?runtime, ?secure) ||
-        !step(?runtime, ?secure)) { ret 10; }
-    # the write held the turn and sent the owed record exactly once
     if (transport_state.writes != 2 || secure.sender != stream.WRITE_LANE ||
-        secure.turn != stream.READ_LANE) { ret 11; }
-    if (!step(?runtime, ?secure) || secure.reading.park != stream.PARK_PEER) { ret 12; }
+        transport.snapshot(?secure.writing.operation).application_bytes != 3) { ret 8; }
+    if (!step(?runtime, ?secure) || secure.reading.park != stream.PARK_PEER) { ret 9; }
+    pool.relax(?parked_squeeze);
     if (!runtime_ok(io_runtime.complete(?runtime, secure.writing.operation.lower_token,
         secure.wire_output_len, 0, false)) || !step(?runtime, ?secure) ||
-        !lane_ended(?secure.writing, error.OK, 3) || secure.core_event_sending) { ret 13; }
+        !lane_ended(?secure.writing, error.OK, 3) || secure.core_event_sending) { ret 10; }
     # the read is woken once the record is out and goes back to reading
     if (!step(?runtime, ?secure) || transport_state.reads != 2 ||
-        transport_state.writes != 2 || secure.state != stream.OPEN) { ret 14; }
+        transport_state.writes != 2 || secure.state != stream.OPEN) { ret 11; }
     if (!stream.destroy_operation(?secure, token(65, 1)) ||
         !transition_ok(cancel.cancel(?reads)) || !step(?runtime, ?secure) ||
         !lane_ended(?secure.reading, error.CANCELLED, 0) ||
-        !stream.destroy_operation(?secure, token(65, 2))) { ret 15; }
+        !stream.destroy_operation(?secure, token(65, 2))) { ret 12; }
     if (!stream.destroy(?secure) || pool.held(?parked_harness) != 0 ||
         !pool.destroy(?parked_harness) || !operation_ok(cancel.dnit(?writes)) ||
         !operation_ok(cancel.dnit(?reads)) ||
         !runtime_closed(io_runtime.close(?runtime)) ||
-        !runtime_ok(io_runtime.dnit(?runtime))) { ret 16; }
+        !runtime_ok(io_runtime.dnit(?runtime))) { ret 13; }
     ret 0;
 }
 
