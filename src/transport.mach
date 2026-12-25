@@ -53,6 +53,7 @@ fun descriptor_equal(first: *Transport, second: *Transport) bool {
         first.submit_abort::usize == second.submit_abort::usize;
 }
 
+# copy a descriptor whose fields hang together and stay put while they are read
 fun load(transport: *Transport, output: *Transport) bool {
     if (!memory_range.valid(transport::*u8, $size_of(Transport)) ||
         !memory_range.valid(output::*u8, $size_of(Transport))) { ret false; }
@@ -64,14 +65,17 @@ fun load(transport: *Transport, output: *Transport) bool {
         output.submit_read::usize == 0 || output.submit_write::usize == 0 ||
         output.submit_shutdown::usize == 0 || output.submit_close::usize == 0 ||
         output.submit_abort::usize == 0 ||
-        io_runtime.aliases(output.runtime, transport::*u8,
-        $size_of(Transport)) ||
-        io_runtime.aliases(output.runtime, output.context::*u8,
-        output.context_size) ||
-        output.aliases_state(output.context, transport::*u8,
-        $size_of(Transport)) ||
         !descriptor_equal(output, transport)) { ret false; }
     ret true;
+}
+
+# load a descriptor that is itself clear of the runtime and the state behind it
+fun load_clear(transport: *Transport, output: *Transport) bool {
+    ret load(transport, output) &&
+        !io_runtime.aliases(output.runtime, transport::*u8, $size_of(Transport)) &&
+        !io_runtime.aliases(output.runtime, output.context::*u8, output.context_size) &&
+        !output.aliases_state(output.context, transport::*u8, $size_of(Transport)) &&
+        descriptor_equal(output, transport);
 }
 
 # a value cleared by declaration rather than by an empty literal: a record
@@ -84,15 +88,27 @@ pub fun no_transport() Transport {
 
 pub fun valid(transport: *Transport) bool {
     var descriptor: Transport;
-    ret load(transport, ?descriptor);
+    ret load_clear(transport, ?descriptor);
 }
 
-fun state_overlaps_loaded(owner: *Transport, descriptor: *Transport,
+# whether a range an operation brings meets the transport or its context. the
+# runtime's and the driver's tables are not searched here, since every read and
+# write asks: std takes the same buffers for a plain stream on its caller's word
+fun record_overlaps(owner: *Transport, descriptor: *Transport,
     data: *u8, len: usize) bool {
-    if (!memory_range.valid(data, len) ||
+    ret !memory_range.valid(data, len) ||
         memory_range.overlap(owner::*u8, $size_of(Transport), data, len) ||
         memory_range.overlap(descriptor.context::*u8,
         descriptor.context_size, data, len) ||
+        !descriptor_equal(descriptor, owner);
+}
+
+# whether a record that is kept meets the transport or anything it stands on.
+# this walks every table of the runtime and the driver, so it is for making a
+# record and never for using one
+fun state_overlaps_loaded(owner: *Transport, descriptor: *Transport,
+    data: *u8, len: usize) bool {
+    if (record_overlaps(owner, descriptor, data, len) ||
         io_runtime.aliases(descriptor.runtime, data, len) ||
         descriptor.aliases_state(descriptor.context, data, len)) { ret true; }
     ret !descriptor_equal(descriptor, owner);
@@ -118,7 +134,7 @@ pub fun pin(provider: *Provider, transport: *Transport) bool {
     if (provider == nil ||
         !memory_range.valid(provider::*u8, $size_of(Provider))) { ret false; }
     var descriptor: Transport;
-    if (!load(transport, ?descriptor)) { ret false; }
+    if (!load_clear(transport, ?descriptor)) { ret false; }
     val owned: bool = transport::*u8 == (?provider.descriptor)::*u8;
     # a provider that is its own owner only has to stay clear of the state
     # behind the descriptor; any other provider stays clear of its owner too
@@ -145,7 +161,7 @@ fun provider_valid(provider: *Provider) bool {
 
 pub fun state_overlaps(transport: *Transport, data: *u8, len: usize) bool {
     var descriptor: Transport;
-    if (!load(transport, ?descriptor)) { ret true; }
+    if (!load_clear(transport, ?descriptor)) { ret true; }
     ret state_overlaps_loaded(transport, ?descriptor, data, len);
 }
 
@@ -158,9 +174,9 @@ pub fun read(
 ) res[io_runtime.Token, io_error.Error] {
     var descriptor: Transport;
     if (!load(transport, ?descriptor) || scope == nil ||
-        state_overlaps_loaded(transport, ?descriptor, scope::*u8,
+        record_overlaps(transport, ?descriptor, scope::*u8,
         $size_of(cancel.Scope)) ||
-        state_overlaps_loaded(transport, ?descriptor, buffer, length) ||
+        record_overlaps(transport, ?descriptor, buffer, length) ||
         memory_range.overlap(scope::*u8, $size_of(cancel.Scope), buffer,
         length)) {
         ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_READ)};
@@ -178,9 +194,9 @@ pub fun write(
 ) res[io_runtime.Token, io_error.Error] {
     var descriptor: Transport;
     if (!load(transport, ?descriptor) || scope == nil ||
-        state_overlaps_loaded(transport, ?descriptor, scope::*u8,
+        record_overlaps(transport, ?descriptor, scope::*u8,
         $size_of(cancel.Scope)) ||
-        state_overlaps_loaded(transport, ?descriptor, buffer, length) ||
+        record_overlaps(transport, ?descriptor, buffer, length) ||
         memory_range.overlap(scope::*u8, $size_of(cancel.Scope), buffer,
         length)) {
         ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_WRITE)};
@@ -196,7 +212,7 @@ pub fun close(
 ) res[io_runtime.Token, io_error.Error] {
     var descriptor: Transport;
     if (!load(transport, ?descriptor) || scope == nil ||
-        state_overlaps_loaded(transport, ?descriptor, scope::*u8,
+        record_overlaps(transport, ?descriptor, scope::*u8,
         $size_of(cancel.Scope))) {
         ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_CLOSE)};
     }
@@ -210,7 +226,7 @@ pub fun shutdown(
 ) res[io_runtime.Token, io_error.Error] {
     var descriptor: Transport;
     if (!load(transport, ?descriptor) || scope == nil ||
-        state_overlaps_loaded(transport, ?descriptor, scope::*u8,
+        record_overlaps(transport, ?descriptor, scope::*u8,
         $size_of(cancel.Scope))) {
         ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_SHUTDOWN)};
     }
@@ -224,7 +240,7 @@ pub fun abort(
 ) res[io_runtime.Token, io_error.Error] {
     var descriptor: Transport;
     if (!load(transport, ?descriptor) || scope == nil ||
-        state_overlaps_loaded(transport, ?descriptor, scope::*u8,
+        record_overlaps(transport, ?descriptor, scope::*u8,
         $size_of(cancel.Scope))) {
         ret res[io_runtime.Token, io_error.Error].err{invalid(io_error.OP_CLOSE)};
     }
@@ -352,7 +368,6 @@ pub val OPERATION_WAITING:    OperationState = 2;
 pub val OPERATION_TERMINAL:   OperationState = 3;
 pub val OPERATION_DESTROYED:  OperationState = 4;
 pub val OPERATION_SUBMITTING: OperationState = 5;
-pub val OPERATION_ACCEPTING:  OperationState = 6;
 
 pub rec Token {
     index:      u32;
@@ -400,11 +415,7 @@ pub rec Operation {
     cancellation_error:     error.Error;
     provider:               *Provider;
     provider_drifted:       bool;
-    # the transport state the operation, its scope and its application buffer
-    # were found clear of, nil until they have been
-    clear_runtime: *io_runtime.Runtime;
-    clear_context: ptr;
-    lock:          mutex.Mutex;
+    lock:                   mutex.Mutex;
 }
 
 fun reason_error(reason: cancel.Reason) error.Error {
@@ -424,8 +435,7 @@ pub fun map_error(failure: io_error.Error) error.Error {
 fun terminal_locked(operation: *Operation, terminal_error: error.Error, end_of_stream: bool, cancellation_owner: bool) bool {
     if (operation.state == OPERATION_TERMINAL || operation.state == OPERATION_DESTROYED) { ret false; }
     if (operation.state == OPERATION_WAITING ||
-        operation.state == OPERATION_SUBMITTING ||
-        operation.state == OPERATION_ACCEPTING) { ret false; }
+        operation.state == OPERATION_SUBMITTING) { ret false; }
     if (!cancellation_owner && operation.cancellation_active) {
         if (!transition_ok(cancel.unregister(?operation.cancellation))) { ret false; }
         operation.cancellation_active = false;
@@ -443,8 +453,7 @@ fun cancel_operation(context: ptr, reason: cancel.Reason) {
     operation.cancellation_requested = true;
     operation.cancellation_error     = reason_error(reason);
     if (operation.state != OPERATION_WAITING &&
-        operation.state != OPERATION_SUBMITTING &&
-        operation.state != OPERATION_ACCEPTING) {
+        operation.state != OPERATION_SUBMITTING) {
         terminal_locked(operation, operation.cancellation_error, false, true);
     }
     mutex.unlock(?operation.lock);
@@ -495,8 +504,6 @@ pub fun begin(
     operation.cancellation_error     = error.OK;
     operation.provider               = nil;
     operation.provider_drifted       = false;
-    operation.clear_runtime          = nil;
-    operation.clear_context          = nil;
     operation.lock                   = mutex.make();
     cancel.registration_make(?operation.cancellation);
     val attached: cancel.Reason = cancel.attach(scope, ?operation.cancellation, cancel_operation, operation::ptr);
@@ -516,23 +523,17 @@ pub fun begin(
 # state behind a provider
 fun ranges_clear(provider: *Provider, operation: *Operation, scope: *cancel.Scope,
     buffer: *u8, length: usize) bool {
-    ret !state_overlaps_loaded(provider.owner, ?provider.descriptor, operation::*u8,
+    ret !record_overlaps(provider.owner, ?provider.descriptor, operation::*u8,
         $size_of(Operation)) &&
-        !state_overlaps_loaded(provider.owner, ?provider.descriptor, scope::*u8,
+        !record_overlaps(provider.owner, ?provider.descriptor, scope::*u8,
         $size_of(cancel.Scope)) &&
-        !state_overlaps_loaded(provider.owner, ?provider.descriptor, buffer, length);
-}
-
-fun remember_clear(operation: *Operation, provider: *Provider) {
-    operation.clear_runtime = provider.descriptor.runtime;
-    operation.clear_context = provider.descriptor.context;
+        !record_overlaps(provider.owner, ?provider.descriptor, buffer, length);
 }
 
 # begin an operation whose actions all go to one provider
 #
 # the operation, the scope and the buffer are checked against the provider here,
-# once, and each action then checks only the buffer it brings. an operation from
-# begin has them checked by its first action instead
+# where an operation from begin has them checked by its first action
 # ---
 # operation, token, kind, scope, buffer, length, context: as begin takes them
 # provider: the pinned transport the operation submits to
@@ -547,11 +548,9 @@ pub fun begin_on(
     length: usize,
     context: usize,
 ) bool {
-    if (operation == nil || scope == nil || !provider_valid(provider) ||
-        !ranges_clear(provider, operation, scope, buffer, length) ||
-        !begin(operation, token, kind, scope, buffer, length, context)) { ret false; }
-    remember_clear(operation, provider);
-    ret true;
+    ret operation != nil && scope != nil && provider_valid(provider) &&
+        ranges_clear(provider, operation, scope, buffer, length) &&
+        begin(operation, token, kind, scope, buffer, length, context);
 }
 
 # hand an action, its ranges already checked, to the transport
@@ -617,14 +616,12 @@ pub fun begin_action(operation: *Operation, provider: *Provider, action: Action)
     operation.state = OPERATION_SUBMITTING;
     mutex.unlock(?operation.lock);
 
-    val transport:  *Transport = provider.owner;
-    var descriptor: Transport  = provider.descriptor;
-    val cleared:    bool       = operation.clear_runtime == descriptor.runtime &&
-        operation.clear_context == descriptor.context;
-    val valid_submission: bool = provider_valid(provider) &&
-        (cleared || ranges_clear(provider, operation, operation.scope,
-        operation.application_buffer, operation.application_length)) &&
-        !state_overlaps_loaded(transport, ?descriptor, action.buffer,
+    val transport:        *Transport = provider.owner;
+    var descriptor:       Transport  = provider.descriptor;
+    val valid_submission: bool       = provider_valid(provider) &&
+        ranges_clear(provider, operation, operation.scope,
+        operation.application_buffer, operation.application_length) &&
+        !record_overlaps(transport, ?descriptor, action.buffer,
         action.length);
     mutex.lock(?operation.lock);
     if (operation.state != OPERATION_SUBMITTING) {
@@ -640,7 +637,6 @@ pub fun begin_action(operation: *Operation, provider: *Provider, action: Action)
         ret false;
     }
     operation.provider = provider;
-    remember_clear(operation, provider);
     mutex.unlock(?operation.lock);
 
     val submitted: res[io_runtime.Token, io_error.Error] =
@@ -706,31 +702,6 @@ fun completion_matches(operation: *Operation, completion: *io_runtime.Completion
     ret false;
 }
 
-fun completion_equal(first: *io_runtime.Completion,
-    second: *io_runtime.Completion) bool {
-    ret token_equals(first.token, second.token) && first.kind == second.kind &&
-        first.context == second.context && first.bytes == second.bytes &&
-        first.items == second.items && first.resource == second.resource &&
-        first.has_error == second.has_error &&
-        first.error.kind == second.error.kind &&
-        first.error.code == second.error.code &&
-        first.error.operation == second.error.operation &&
-        first.end_of_stream == second.end_of_stream;
-}
-
-fun provider_state_overlaps(descriptor: *Transport, data: *u8,
-    len: usize) bool {
-    if (descriptor == nil || descriptor.runtime == nil ||
-        descriptor.aliases_state::usize == 0 ||
-        !memory_range.valid(data, len) ||
-        !memory_range.valid(descriptor.context::*u8,
-        descriptor.context_size)) { ret true; }
-    ret memory_range.overlap(descriptor.context::*u8,
-        descriptor.context_size, data, len) ||
-        io_runtime.aliases(descriptor.runtime, data, len) ||
-        descriptor.aliases_state(descriptor.context, data, len);
-}
-
 # reads and writes move at most what was submitted; every other action moves nothing
 fun transfer_fits(kind: ActionKind, length: usize, completion: *io_runtime.Completion) bool {
     if (kind == TRANSPORT_READ || kind == TRANSPORT_WRITE) { ret completion.bytes <= length; }
@@ -747,23 +718,16 @@ pub fun accept(operation: *Operation, completion: *io_runtime.Completion) bool {
         mutex.unlock(?operation.lock);
         ret false;
     }
-    val provider: *Provider             = operation.provider;
-    val settled:  io_runtime.Completion = @completion;
-    operation.state = OPERATION_ACCEPTING;
-    mutex.unlock(?operation.lock);
-    val aliases_provider: bool = provider == nil ||
-        provider_state_overlaps(?provider.descriptor,
-        completion::*u8, $size_of(io_runtime.Completion));
-    mutex.lock(?operation.lock);
-    if (operation.state != OPERATION_ACCEPTING) {
-        mutex.unlock(?operation.lock);
-        ret false;
-    }
-    val lower_kind:        ActionKind = operation.lower_kind;
-    val lower_length:      usize      = operation.lower_length;
-    val completion_stable: bool       = completion_equal(?settled, completion);
-    val provider_stable:   bool       = provider_valid(provider);
-    val provider_drifted:  bool       = operation.provider_drifted || !provider_stable;
+    val provider:         *Provider             = operation.provider;
+    val settled:          io_runtime.Completion = @completion;
+    val aliases_provider: bool                  = provider == nil ||
+        memory_range.overlap(provider.descriptor.context::*u8,
+        provider.descriptor.context_size, completion::*u8,
+        $size_of(io_runtime.Completion));
+    val lower_kind:       ActionKind = operation.lower_kind;
+    val lower_length:     usize      = operation.lower_length;
+    val provider_stable:  bool       = provider_valid(provider);
+    val provider_drifted: bool       = operation.provider_drifted || !provider_stable;
     operation.state            = OPERATION_OPEN;
     operation.lower_kind       = 0;
     operation.lower_buffer     = nil;
@@ -772,7 +736,7 @@ pub fun accept(operation: *Operation, completion: *io_runtime.Completion) bool {
     operation.provider_drifted = false;
     # a cancelled, timed-out or failed completion still reports the transfer
     # that finished before it, and that transfer is as real as a successful one
-    val transfer_valid: bool = !aliases_provider && completion_stable && !provider_drifted &&
+    val transfer_valid: bool = !aliases_provider && !provider_drifted &&
         transfer_fits(lower_kind, lower_length, ?settled);
     operation.last_transport_bytes = 0;
     operation.last_end_of_stream   = false;

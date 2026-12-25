@@ -80,19 +80,17 @@ rec TestTransport {
     runtime:              *io_runtime.Runtime;
     last_scope:           *cancel.Scope;
     reentrant_operation:  *transport.Operation;
-    reentrant_completion: *io_runtime.Completion;
     reentrant_transport:  *transport.Provider;
     reentrant_action:     transport.Action;
     descriptor:           *transport.Transport;
     cancel_during_submit: bool;
     fail_during_submit:   bool;
     mutate_descriptor:    bool;
-    mutate_completion:    bool;
+    searches:             usize;
     concurrent_reentry:   bool;
     concurrent_refused:   bool;
     reentry_rejected:     bool;
     snapshot_rejected:    bool;
-    accept_rejected:      bool;
     submission_rejected:  bool;
     concurrent_entered:   i64;
     concurrent_result:    i64;
@@ -125,25 +123,7 @@ fun test_aliases_state(context: ptr, data: *u8, len: usize) bool {
         ret true;
     }
     val state: *TestTransport = context::*TestTransport;
-    if (state.mutate_completion && state.reentrant_completion != nil &&
-        data == state.reentrant_completion::*u8 &&
-        len == $size_of(io_runtime.Completion)) {
-        state.reentrant_completion.bytes         = state.reentrant_completion.bytes + 1;
-        state.reentrant_completion.items         = state.reentrant_completion.items + 1;
-        state.reentrant_completion.end_of_stream =
-            !state.reentrant_completion.end_of_stream;
-    }
-    if (state.reentrant_operation != nil &&
-        state.reentrant_completion != nil) {
-        state.accept_rejected = !transport.accept(state.reentrant_operation,
-            state.reentrant_completion);
-    }
-    if (state.reentrant_operation != nil &&
-        state.reentrant_transport != nil && state.reentrant_action.kind != 0) {
-        state.submission_rejected = !transport.begin_action(
-            state.reentrant_operation, state.reentrant_transport,
-            state.reentrant_action);
-    }
+    state.searches = state.searches + 1;
     if (io_runtime.aliases(state.runtime, state::*u8,
         $size_of(TestTransport))) { ret true; }
     ret memory_range.overlap(state::*u8, $size_of(TestTransport), data, len) ||
@@ -190,6 +170,9 @@ fun test_read(context: ptr, scope: *cancel.Scope, buffer: *u8, length: usize, to
     state.reads      = state.reads + 1;
     if (state.reentrant_operation != nil) {
         transport.snapshot(state.reentrant_operation);
+        state.submission_rejected = !transport.begin_action(
+            state.reentrant_operation, state.reentrant_transport,
+            state.reentrant_action);
     }
     if (state.cancel_during_submit) { transition_ok(cancel.cancel(scope)); }
     ret test_submit(context, scope, io_runtime.READ, buffer, length, token_context);
@@ -224,19 +207,17 @@ fun make_test_transport(adapter: *transport.Transport, state: *TestTransport, ru
     state.runtime              = runtime;
     state.last_scope           = nil;
     state.reentrant_operation  = nil;
-    state.reentrant_completion = nil;
     state.reentrant_transport  = nil;
     state.reentrant_action     = transport.Action{};
     state.descriptor           = adapter;
     state.cancel_during_submit = false;
     state.fail_during_submit   = false;
     state.mutate_descriptor    = false;
-    state.mutate_completion    = false;
+    state.searches             = 0;
     state.concurrent_reentry   = false;
     state.concurrent_refused   = false;
     state.reentry_rejected     = false;
     state.snapshot_rejected    = false;
-    state.accept_rejected      = false;
     state.submission_rejected  = false;
     atomic.store(?state.concurrent_entered, 0);
     atomic.store(?state.concurrent_result, 0);
@@ -344,6 +325,42 @@ fun take_one(runtime: *io_runtime.Runtime, completion: *io_runtime.Completion) b
     val polled: res[usize, io_error.Error] = io_runtime.poll(runtime, completion, 1);
     if (sel polled.err) { ret false; }
     ret polled.ok == 1;
+}
+
+# a search of the state behind a transport walks tables that grow with the
+# connections, so it belongs to making a stream and never to using one
+test transport__an_operation_searches_no_state_behind_the_transport {
+    var runtime: io_runtime.Runtime;
+    if (!make_runtime(?runtime, 4)) { ret 1; }
+    var scope: cancel.Scope;
+    if (!operation_ok(cancel.make_root(?scope, opt[time.Instant].none{}))) { ret 2; }
+    var state:   TestTransport;
+    var adapter: transport.Transport;
+    make_test_transport(?adapter, ?state, ?runtime);
+    var provider: transport.Provider = transport.no_provider();
+    if (!transport.pin(?provider, ?adapter) || state.searches == 0) { ret 3; }
+
+    val searches:   usize = state.searches;
+    var buffer:     [4]u8;
+    var operation:  transport.Operation;
+    var completion: io_runtime.Completion;
+    if (!transport.begin_on(?operation, ?provider, transport.Token{index: 9, generation: 1},
+        transport.APPLICATION_READ, ?scope, ?buffer[0], 4, 0)) { ret 4; }
+    if (!transport.begin_action(?operation, ?provider,
+        transport.Action{kind: transport.TRANSPORT_READ, buffer: ?buffer[0], length: 4, context: 0})) { ret 5; }
+    if (!runtime_ok(io_runtime.complete(?runtime, operation.lower_token, 4, 0, false)) ||
+        !take_one(?runtime, ?completion) || !transport.accept(?operation, ?completion)) { ret 6; }
+    if (state.searches != searches) { ret 7; }
+
+    # the context is still refused, wherever an operation names it
+    if (transport.begin_action(?operation, ?provider,
+        transport.Action{kind: transport.TRANSPORT_READ, buffer: (?state)::*u8, length: 1, context: 0})) { ret 8; }
+    if (!transport.finish(?operation, error.OK, false) || !transport.destroy_operation(?operation)) { ret 9; }
+    if (transport.begin_on(?operation, ?provider, transport.Token{index: 9, generation: 2},
+        transport.APPLICATION_READ, ?scope, (?state)::*u8, 1, 0)) { ret 10; }
+    if (!operation_ok(cancel.dnit(?scope)) || !runtime_closed(io_runtime.close(?runtime)) ||
+        !runtime_ok(io_runtime.dnit(?runtime))) { ret 11; }
+    ret 0;
 }
 
 test transport__one_application_write_may_drive_write_and_read_completions {
@@ -477,26 +494,9 @@ test transport__descriptor_drift_retains_lower_ownership_and_fails_closed {
         !transport.destroy_operation(?operation)) {
         ret 10;
     }
-    if (!transport.begin(?operation,
-        transport.Token{index: 20, generation: 4},
-        transport.APPLICATION_CLOSE, ?scope, nil, 0, 0) ||
-        !transport.begin_action(?operation, ?provider,
-        transport.Action{kind: transport.TRANSPORT_CLOSE,
-        buffer: nil, length: 0, context: 0}) ||
-        !runtime_ok(io_runtime.complete(?runtime,
-        operation.lower_token, 0, 0, false)) ||
-        !take_one(?runtime, ?completion)) { ret 11; }
-    state.reentrant_operation  = ?operation;
-    state.reentrant_completion = ?completion;
-    state.mutate_completion    = true;
-    if (!transport.accept(?operation, ?completion) ||
-        transport.snapshot(?operation).terminal_error != error.INTERNAL_ERROR ||
-        !state.accept_rejected || !transport.destroy_operation(?operation)) {
-        ret 12;
-    }
     if (!operation_ok(cancel.dnit(?scope)) ||
         !runtime_closed(io_runtime.close(?runtime)) ||
-        !runtime_ok(io_runtime.dnit(?runtime))) { ret 13; }
+        !runtime_ok(io_runtime.dnit(?runtime))) { ret 11; }
     ret 0;
 }
 
