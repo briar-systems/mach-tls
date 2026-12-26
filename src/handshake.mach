@@ -129,6 +129,13 @@ pub fun parse_version(input: *u8, length: usize, limit: usize, tls12: bool,
     ret progress(COMPLETE, total, 0, total, error.OK);
 }
 
+# why a message parse refused for its length fails: a finished has one size
+# and any other is malformed, where another message is only more than is taken
+pub fun refused_length(message_type: MessageType, failure: error.Error) error.Error {
+    if (message_type == FINISHED && failure == error.RESOURCE_LIMIT) { ret error.DECODE_ERROR; }
+    ret failure;
+}
+
 # serialize one frame transactionally into caller-owned storage
 pub fun serialize(message_type: MessageType, body: contracts.Bytes,
     output: contracts.Buffer) Progress {

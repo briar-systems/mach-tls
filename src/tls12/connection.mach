@@ -1872,34 +1872,26 @@ fun build_server_finished(value: *Handshake) error.Error {
     ret error.OK;
 }
 
+# drive took only a message of a type its state expects
 fun process_frame(value: *Handshake, frame: contracts.Bytes,
     message: *handshake.Message) error.Error {
     val kind: handshake.MessageType = message.header.message_type;
     if (value.state == C_EXPECT_SERVER_HELLO) {
-        if (kind != handshake.SERVER_HELLO) { ret error.UNEXPECTED_MESSAGE; }
         ret handle_server_hello(value, frame, message);
     }
     if (value.state == C_EXPECT_CERTIFICATE) {
-        if (kind != handshake.CERTIFICATE) { ret error.UNEXPECTED_MESSAGE; }
         ret handle_server_certificate(value, frame, message);
     }
     if (value.state == C_EXPECT_KEY_EXCHANGE) {
-        if (kind != handshake.SERVER_KEY_EXCHANGE) {
-            ret error.UNEXPECTED_MESSAGE;
-        }
         ret handle_server_key_exchange(value, frame, message);
     }
     if (value.state == C_EXPECT_REQUEST_OR_DONE) {
         if (kind == handshake.CERTIFICATE_REQUEST) {
             ret handle_certificate_request(value, frame, message);
         }
-        if (kind == handshake.SERVER_HELLO_DONE) {
-            ret handle_server_hello_done(value, frame, message);
-        }
-        ret error.UNEXPECTED_MESSAGE;
+        ret handle_server_hello_done(value, frame, message);
     }
     if (value.state == C_EXPECT_SERVER_FINISHED) {
-        if (kind != handshake.FINISHED) { ret error.UNEXPECTED_MESSAGE; }
         val verified: error.Error = handle_peer_finished(value, frame, message);
         if (verified != error.OK) { ret verified; }
         value.authenticated = true;
@@ -1912,17 +1904,12 @@ fun process_frame(value: *Handshake, frame: contracts.Bytes,
         ret error.OK;
     }
     if (value.state == S_EXPECT_CLIENT_HELLO) {
-        if (kind != handshake.CLIENT_HELLO) { ret error.UNEXPECTED_MESSAGE; }
         ret handle_client_hello(value, frame, message);
     }
     if (value.state == S_EXPECT_KEY_EXCHANGE) {
-        if (kind != handshake.CLIENT_KEY_EXCHANGE) {
-            ret error.UNEXPECTED_MESSAGE;
-        }
         ret handle_client_key_exchange(value, frame, message);
     }
     if (value.state == S_EXPECT_CLIENT_FINISHED) {
-        if (kind != handshake.FINISHED) { ret error.UNEXPECTED_MESSAGE; }
         val verified: error.Error = handle_peer_finished(value, frame, message);
         if (verified != error.OK) { ret verified; }
         val built: error.Error = build_server_finished(value);
@@ -1935,21 +1922,38 @@ fun process_frame(value: *Handshake, frame: contracts.Bytes,
         ret error.OK;
     }
     # neither role ever renegotiates
-    if (value.state == ESTABLISHED) {
-        if (kind == handshake.HELLO_REQUEST ||
-            kind == handshake.CLIENT_HELLO) { ret error.NO_RENEGOTIATION; }
-        ret error.UNEXPECTED_MESSAGE;
-    }
+    if (value.state == ESTABLISHED) { ret error.NO_RENEGOTIATION; }
     ret error.UNEXPECTED_MESSAGE;
 }
 
-# the limit for the next buffered message, chosen by its type
-fun peer_limit(value: *Handshake) usize {
-    var message_type: handshake.MessageType = 0;
-    if (value.input_read < value.input_len) {
-        message_type = value.buffers.input.chunk.data[value.input_read];
+fun expects(value: *Handshake, kind: handshake.MessageType) bool {
+    if (kind == handshake.SERVER_HELLO)        { ret value.state == C_EXPECT_SERVER_HELLO; }
+    if (kind == handshake.CERTIFICATE)         { ret value.state == C_EXPECT_CERTIFICATE; }
+    if (kind == handshake.SERVER_KEY_EXCHANGE) { ret value.state == C_EXPECT_KEY_EXCHANGE; }
+    if (kind == handshake.CERTIFICATE_REQUEST || kind == handshake.SERVER_HELLO_DONE) {
+        ret value.state == C_EXPECT_REQUEST_OR_DONE;
     }
-    ret config.peer_message_limit(limits(value), message_type);
+    if (kind == handshake.CLIENT_KEY_EXCHANGE) { ret value.state == S_EXPECT_KEY_EXCHANGE; }
+    if (kind == handshake.FINISHED) {
+        ret value.state == C_EXPECT_SERVER_FINISHED || value.state == S_EXPECT_CLIENT_FINISHED;
+    }
+    # either asks to renegotiate once the handshake is over
+    if (kind == handshake.HELLO_REQUEST) { ret value.state == ESTABLISHED; }
+    if (kind == handshake.CLIENT_HELLO) {
+        ret value.state == S_EXPECT_CLIENT_HELLO || value.state == ESTABLISHED;
+    }
+    ret false;
+}
+
+# the largest message of this type the handshake takes next, header included,
+# or 0 where it takes none. it is asked before a message is buffered whole, so
+# a peer can have no more kept for it than what it owes
+fun expected_limit(value: *Handshake, kind: handshake.MessageType) usize {
+    if (!expects(value, kind))           { ret 0; }
+    if (kind == handshake.CLIENT_HELLO)  { ret limits(value).max_client_hello_bytes; }
+    if (kind == handshake.HELLO_REQUEST) { ret handshake.HEADER_SIZE; }
+    if (kind == handshake.FINISHED)      { ret handshake.HEADER_SIZE + tls12.VERIFY_DATA_SIZE; }
+    ret config.peer_message_limit(limits(value), kind);
 }
 
 fun no_buffers() Buffers {
@@ -1987,16 +1991,22 @@ fun drive(value: *Handshake) engine.Result {
             value.input_len  = 0;
             ret result(engine.MORE, error.OK, 0, handshake.HEADER_SIZE);
         }
+        val next:  handshake.MessageType = value.buffers.input.chunk.data[value.input_read];
+        val limit: usize                 = expected_limit(value, next);
+        if (limit == 0) {
+            ret fail(value, error.UNEXPECTED_MESSAGE, record.UNEXPECTED_MESSAGE_ALERT);
+        }
         var message: handshake.Message;
         val parsed:  handshake.Progress = handshake.parse_version(
             ?value.buffers.input.chunk.data[value.input_read],
             value.input_len - value.input_read,
-            peer_limit(value) - handshake.HEADER_SIZE, true, ?message);
+            limit - handshake.HEADER_SIZE, true, ?message);
         if (parsed.status == handshake.NEED_INPUT) {
             ret result(engine.MORE, error.OK, 0, parsed.required);
         }
         if (parsed.status != handshake.COMPLETE) {
-            ret fail(value, parsed.error, engine.alert_for(parsed.error));
+            val refused: error.Error = handshake.refused_length(next, parsed.error);
+            ret fail(value, refused, engine.alert_for(refused));
         }
         val frame: contracts.Bytes = contracts.Bytes{
             data: ?value.buffers.input.chunk.data[value.input_read], len: parsed.consumed
