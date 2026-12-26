@@ -2415,43 +2415,41 @@ fun issue_tickets(server: *Handshake) error.Error {
     ret error.OK;
 }
 
+# drive took only a message of the type its state expects
 fun process_frame(server: *Handshake, frame: contracts.Bytes,
     message: *handshake.Message) error.Error {
     if (server.state == EXPECT_CLIENT_HELLO ||
         server.state == EXPECT_RETRY_HELLO) {
-        if (message.header.message_type != handshake.CLIENT_HELLO) {
-            ret error.UNEXPECTED_MESSAGE;
-        }
         ret handle_client_hello(server, frame, message);
     }
     if (server.state == EXPECT_CLIENT_CERTIFICATE) {
-        if (message.header.message_type != handshake.CERTIFICATE) {
-            ret error.UNEXPECTED_MESSAGE;
-        }
         ret handle_client_certificate(server, frame, message);
     }
     if (server.state == EXPECT_CLIENT_CERTIFICATE_VERIFY) {
-        if (message.header.message_type != handshake.CERTIFICATE_VERIFY) {
-            ret error.UNEXPECTED_MESSAGE;
-        }
         ret handle_client_certificate_verify(server, frame, message);
     }
     if (server.state == EXPECT_CLIENT_FINISHED) {
-        if (message.header.message_type != handshake.FINISHED) {
-            ret error.UNEXPECTED_MESSAGE;
-        }
         ret handle_client_finished(server, frame, message);
     }
     ret error.UNEXPECTED_MESSAGE;
 }
 
-# the limit for the next buffered message, chosen by its type
-fun peer_limit(server: *Handshake) usize {
-    var message_type: handshake.MessageType = 0;
-    if (server.input_read < server.input_len) {
-        message_type = server.buffers.input.chunk.data[server.input_read];
+# the largest message of this type the handshake takes next, header included,
+# or 0 where it takes none. it is asked before a message is buffered whole, so
+# a client can have no more kept for it than what it owes
+fun expected_limit(server: *Handshake, message_type: handshake.MessageType) usize {
+    val limits: config.Limits = server.config.limits;
+    if (message_type == handshake.CLIENT_HELLO && (server.state == EXPECT_CLIENT_HELLO ||
+        server.state == EXPECT_RETRY_HELLO)) { ret limits.max_client_hello_bytes; }
+    if ((message_type == handshake.CERTIFICATE && server.state == EXPECT_CLIENT_CERTIFICATE) ||
+        (message_type == handshake.CERTIFICATE_VERIFY &&
+        server.state == EXPECT_CLIENT_CERTIFICATE_VERIFY)) {
+        ret config.peer_message_limit(limits, message_type);
     }
-    ret config.peer_message_limit(server.config.limits, message_type);
+    if (message_type == handshake.FINISHED && server.state == EXPECT_CLIENT_FINISHED) {
+        ret handshake.HEADER_SIZE + key_schedule.hash_size(server.schedule.algorithm);
+    }
+    ret 0;
 }
 
 fun drive(server: *Handshake) engine.Result {
@@ -2465,17 +2463,22 @@ fun drive(server: *Handshake) engine.Result {
             server.input_len  = 0;
             ret result(engine.MORE, error.OK, 0, handshake.HEADER_SIZE);
         }
+        val next:  handshake.MessageType = server.buffers.input.chunk.data[server.input_read];
+        val limit: usize                 = expected_limit(server, next);
+        if (limit == 0) {
+            ret fail(server, error.UNEXPECTED_MESSAGE, record.UNEXPECTED_MESSAGE_ALERT);
+        }
         var message: handshake.Message;
         val parsed:  handshake.Progress = handshake.parse(
             ?server.buffers.input.chunk.data[server.input_read],
-            server.input_len - server.input_read,
-            peer_limit(server) - handshake.HEADER_SIZE,
+            server.input_len - server.input_read, limit - handshake.HEADER_SIZE,
             ?message);
         if (parsed.status == handshake.NEED_INPUT) {
             ret result(engine.MORE, error.OK, 0, parsed.required);
         }
         if (parsed.status != handshake.COMPLETE) {
-            ret fail(server, parsed.error, engine.alert_for(parsed.error));
+            val refused: error.Error = handshake.refused_length(next, parsed.error);
+            ret fail(server, refused, engine.alert_for(refused));
         }
         val frame: contracts.Bytes = contracts.Bytes{
             data: ?server.buffers.input.chunk.data[server.input_read], len: parsed.consumed
@@ -3829,6 +3832,77 @@ fun reject_code(listener: *config.ServerConfig, hello_len: usize,
     }
     destroy(?value);
     ret alert;
+}
+
+# a client has nothing kept for it but what the handshake expects of it. every
+# other message is refused by its first bytes, before its body is buffered
+test limits__a_message_the_state_does_not_expect_is_refused_by_its_header {
+    var owner:         secret.Allocator = system_allocator.make();
+    var chain_storage: [1]cert.Certificate;
+    var key:           keys.PrivateKey;
+    var identity:      credentials.Identity;
+    if (!load_test_credentials(?identity, ?chain_storage[0], ?key, ?owner)) { ret 1; }
+    var generation: credentials.Generation = credentials.empty_generation();
+    var store:      credentials.Store      = credentials.empty_store();
+    if (credentials.initialize(?generation, ?identity, 1, 0, nil, false) != contracts.OK ||
+        credentials.initialize_store(?store, ?generation) != contracts.OK) { ret 2; }
+    var counter: u8             = 5;
+    var entropy: secret.Entropy = secret.Entropy{context: ?counter,
+        secret_context: nil, fn_fill: test_entropy, initialized: true};
+    var protocols: [1]config.ProtocolName = [1]config.ProtocolName{
+        config.ProtocolName{data: "h2"::*u8, len: 2}
+    };
+    var versions:   [1]u16                   = [1]u16{tls13.VERSION};
+    var suites:     [1]tls13.CipherSuite     = [1]tls13.CipherSuite{tls13.AES_128_GCM_SHA256};
+    var groups:     [1]tls13.NamedGroup      = [1]tls13.NamedGroup{tls13.X25519};
+    var signatures: [1]tls13.SignatureScheme = [1]tls13.SignatureScheme{tls13.ED25519};
+    var listener:   config.ServerConfig;
+    corpus_listener(?listener, ?store, ?protocols[0], ?versions[0], ?suites[0],
+        ?groups[0], ?signatures[0], ?entropy);
+    var none: ExtraExtension;
+    none.kind      = 0;
+    none.data.data = nil;
+    none.data.len  = 0;
+
+    # a certificate may be longer than a client hello, but none is due yet
+    var fresh:       Handshake;
+    var certificate: [1]u8 = [1]u8{handshake.CERTIFICATE};
+    if (!init(?fresh, ?listener, pool.shared(), none, 0) ||
+        start_at(?fresh, 1800000000).status != engine.OK) { ret 3; }
+    if (ingest(?fresh, engine.INITIAL, ?certificate[0], 1).status != engine.FAILED ||
+        snapshot(?fresh).error != error.UNEXPECTED_MESSAGE || !destroy(?fresh)) { ret 4; }
+
+    # a client hello one byte past its limit
+    var long: [4]u8 = [4]u8{handshake.CLIENT_HELLO, 0, 0x1f, 0xfd};
+    if (!init(?fresh, ?listener, pool.shared(), none, 0) ||
+        start_at(?fresh, 1800000000).status != engine.OK) { ret 5; }
+    if (ingest(?fresh, engine.INITIAL, ?long[0], 4).status != engine.FAILED ||
+        snapshot(?fresh).error != error.RESOURCE_LIMIT || !destroy(?fresh)) { ret 6; }
+
+    # with its hello answered, a client owes a finished of the hash's size
+    var extension_len: usize = extension_server_name(0);
+    extension_len = extension_supported_versions(extension_len, true);
+    extension_len = extension_groups(extension_len, tls13.X25519, false);
+    extension_len = extension_signatures(extension_len);
+    extension_len = extension_alpn(extension_len, "h2"::*u8, 2);
+    extension_len = extension_key_share(extension_len, tls13.X25519, 32);
+    val hello_len: usize = assemble_hello(tls13.LEGACY_VERSION,
+        tls13.AES_128_GCM_SHA256, 1, 0, extension_len);
+    var owed: [4]u8 = [4]u8{handshake.FINISHED, 0, 0, 33};
+    if (!init(?fresh, ?listener, pool.shared(), none, 0) ||
+        start_at(?fresh, 1800000000).status != engine.OK ||
+        ingest(?fresh, engine.INITIAL, ?corpus_hello[0], hello_len).status != engine.OK) { ret 7; }
+    var event: engine.Event;
+    for (next_event(?fresh, ?event)) {
+        if (!complete_event(?fresh, event.token, true)) { ret 8; }
+    }
+    if (ingest(?fresh, engine.HANDSHAKE, ?owed[0], 4).status != engine.FAILED ||
+        snapshot(?fresh).error != error.DECODE_ERROR || !destroy(?fresh)) { ret 9; }
+
+    var retired: *credentials.Generation = nil;
+    credentials.retire_store(?store, ?retired);
+    if (keys.private_dnit(?key) != contracts.OK) { ret 10; }
+    ret 0;
 }
 
 test server__malformed_client_hellos_fail_with_protocol_correct_alerts {

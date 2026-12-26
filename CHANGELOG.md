@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A handshake refuses a message it does not expect by its first byte, and one longer than what it expects by its header. The limit went by the message's type alone and the type was looked at once the message was whole, so a client that had shown nothing yet could have a server keep a certificate message of `max_chain_bytes`, 64 KiB by default, though no certificate was asked for. A `ClientHello` past `max_client_hello_bytes` is refused by its header too.
+
 ## [0.21.3] - 2026-12-25
 
 ### Fixed
