@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.21.5] - 2026-12-28
+
 ### Fixed
 
 - The MAC expected of a peer stays secret until it was compared, and is wiped afterwards (#216). For a Finished in TLS 1.3 and 1.2 and for a PSK binder it was computed into public memory, where the compiler was free to end the comparison at the first difference or to drop the wipe. This was found by reading the source, and no leak was observed.
