@@ -4377,6 +4377,43 @@ test session__a_ticket_resumes_one_connection_and_a_key_update_rekeys_it {
     ret 0;
 }
 
+test session__a_ticket_offered_with_a_wrong_binder_is_refused {
+    var owner: secret.Allocator = system_allocator.make();
+    if (!resume_configure(session.REPLAY_SINGLE_USE, 1, ?owner, clock.at(1800000000, 1800000000))) {
+        ret 1;
+    }
+    var listener: Handshake;
+    var dialer:   client.Handshake;
+    if (resume_connect(?listener, ?dialer, clock.at(1800000000, 1800000000)) != 0 ||
+        pump_post(?listener, ?dialer) != 0) { ret 2; }
+    if (!destroy(?listener) || !client.destroy(?dialer)) { ret 3; }
+
+    var extra:        ExtraExtension;
+    var client_extra: client.ExtraExtension;
+    if (!init(?listener, ?resume_listener, pool.shared(), extra, 0) ||
+        start_moment(?listener, clock.at(1800000100, 1800000100)).status != engine.OK ||
+        !client.init(?dialer, ?resume_dialer, pool.shared(), client_extra, 0) ||
+        client_start_moment(?dialer, clock.at(1800000100, 1800000100)).status != engine.OK) { ret 4; }
+    var hello: engine.Event;
+    if (!client.next_event(?dialer, ?hello) || hello.kind != engine.CRYPTO ||
+        !dialer.offering_psk) { ret 5; }
+
+    # the binder is the end of the hello
+    hello.data.data[hello.data.len - 1] = hello.data.data[hello.data.len - 1] ^ 1;
+    val fed: engine.Result = ingest(?listener, hello.level, hello.data.data, hello.data.len);
+    if (fed.status != engine.FAILED || snapshot(?listener).error != error.DECRYPT_ERROR ||
+        snapshot(?listener).resumed || resume_window.admitted != 0) { ret 6; }
+    var refusal: engine.Event;
+    if (!next_event(?listener, ?refusal) || refusal.kind != engine.ALERT ||
+        refusal.alert != record.DECRYPT_ERROR_ALERT) { ret 7; }
+
+    if (!complete_event(?listener, refusal.token, true) ||
+        !client.complete_event(?dialer, hello.token, true)) { ret 8; }
+    destroy(?listener);
+    client.destroy(?dialer);
+    ret release_resume();
+}
+
 # every engine call below first finds the pool empty. a call that must wait
 # changes nothing, and after a wake its retry proceeds
 #[testing]
