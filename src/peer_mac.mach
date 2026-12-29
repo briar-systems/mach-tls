@@ -1,0 +1,30 @@
+# the comparison of a mac a peer sent with the one expected of it
+
+use crypto.contracts;
+use std.crypto.ct;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.size.usize;
+use tls.secret_copy;
+
+# the longest mac a peer sends, an HMAC-SHA384
+pub val MAX_SIZE: usize = 48;
+
+# whether a peer sent the mac expected of it
+#
+# the running time depends on the two lengths alone, and whether all of the mac matched is
+# all that becomes public. the caller wipes the expected mac.
+# ---
+# received: the mac the peer sent
+# expected: the mac it should have sent
+# ret:      whether they are the same, false for an empty one or one above MAX_SIZE
+#[constant_time("soft")]
+pub fun matches(received: contracts.Bytes, expected: contracts.SecretBytes) bool {
+    if (received.len != expected.len || received.len == 0 || received.len > MAX_SIZE ||
+        received.data == nil || expected.data == nil) { ret false; }
+    var offered: [MAX_SIZE]^u8;
+    secret_copy.conceal(?offered[0], received.data, received.len);
+    val same: ^u8 = ct.eq_bytes(?offered[0], expected.data, received.len);
+    ct.zeroize(?offered[0], MAX_SIZE);
+    ret same:>u8 == 1;
+}

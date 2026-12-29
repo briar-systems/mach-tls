@@ -8,6 +8,8 @@ use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
 use tls.error;
+use tls.peer_mac;
+use tls.secret_copy;
 use tls.tls12;
 use tls.tls13.key_schedule;
 
@@ -318,12 +320,10 @@ pub fun iv_bytes(value: *Secrets, from_client: bool) contracts.Bytes {
     ret contracts.Bytes{data: ?value.server_iv[0], len: value.iv_len};
 }
 
-# verify_data = PRF(master, "client finished" | "server finished", hash)
-pub fun verify_data(value: *Secrets, from_client: bool,
-    transcript_hash: contracts.Bytes, output: contracts.Buffer) error.Error {
-    if (value == nil || !value.master_ready || output.data == nil ||
-        output.capacity < tls12.VERIFY_DATA_SIZE ||
-        transcript_hash.data == nil ||
+# verify_data = PRF(master, "client finished" | "server finished", hash), still secret
+fun verify_data_secret(value: *Secrets, from_client: bool,
+    transcript_hash: contracts.Bytes, output: contracts.SecretBuffer) error.Error {
+    if (value == nil || !value.master_ready || transcript_hash.data == nil ||
         transcript_hash.len != key_schedule.hash_size(value.algorithm)) {
         ret error.ILLEGAL_PARAMETER;
     }
@@ -333,44 +333,48 @@ pub fun verify_data(value: *Secrets, from_client: bool,
     if (from_client) {
         label = contracts.Bytes{data: "client finished"::*u8, len: 15};
     }
+    ret prf(value.algorithm, bytes(value), label, transcript_hash,
+        contracts.Bytes{data: nil, len: 0}, output);
+}
+
+# the verify_data to send, declassified (rfc 5246 section 7.4.9)
+# ---
+# value:           the connection's secrets, with a master secret
+# from_client:     whether the client sends it
+# transcript_hash: the hash of the handshake so far
+# output:          takes the VERIFY_DATA_SIZE bytes
+# ret:             OK, or why there is no value
+pub fun verify_data(value: *Secrets, from_client: bool,
+    transcript_hash: contracts.Bytes, output: contracts.Buffer) error.Error {
+    if (output.data == nil || output.capacity < tls12.VERIFY_DATA_SIZE) {
+        ret error.ILLEGAL_PARAMETER;
+    }
     var produced: [tls12.VERIFY_DATA_SIZE]^u8;
-    ct.zeroize(?produced[0], tls12.VERIFY_DATA_SIZE);
-    val derived: error.Error = prf(value.algorithm, bytes(value), label,
-        transcript_hash, contracts.Bytes{data: nil, len: 0},
-        contracts.SecretBuffer{data: ?produced[0],
-        capacity: tls12.VERIFY_DATA_SIZE});
-    if (derived != error.OK) {
-        ct.zeroize(?produced[0], tls12.VERIFY_DATA_SIZE);
-        ret derived;
-    }
-    var i: usize = 0;
-    for (i < tls12.VERIFY_DATA_SIZE) {
-        output.data[i] = produced[i]:>u8;
-        i              = i + 1;
-    }
-    ct.zeroize(?produced[0], tls12.VERIFY_DATA_SIZE);
+    fin { ct.zeroize(?produced[0], tls12.VERIFY_DATA_SIZE); }
+    val failure: error.Error = verify_data_secret(value, from_client, transcript_hash,
+        contracts.SecretBuffer{data: ?produced[0], capacity: tls12.VERIFY_DATA_SIZE});
+    if (failure != error.OK) { ret failure; }
+    secret_copy.reveal(output.data, ?produced[0], tls12.VERIFY_DATA_SIZE);
     ret error.OK;
 }
 
+# check the verify_data a peer sent
+# ---
+# value:           the connection's secrets, with a master secret
+# from_client:     whether the client sent it
+# transcript_hash: the hash of the handshake before it
+# offered:         the bytes the peer sent
+# ret:             whether they are right, false too where they could not be checked
 pub fun verify_data_matches(value: *Secrets, from_client: bool,
     transcript_hash: contracts.Bytes, offered: contracts.Bytes) bool {
-    if (offered.data == nil || offered.len != tls12.VERIFY_DATA_SIZE) {
+    var expected: [tls12.VERIFY_DATA_SIZE]^u8;
+    fin { ct.zeroize(?expected[0], tls12.VERIFY_DATA_SIZE); }
+    if (verify_data_secret(value, from_client, transcript_hash,
+        contracts.SecretBuffer{data: ?expected[0], capacity: tls12.VERIFY_DATA_SIZE}) != error.OK) {
         ret false;
     }
-    var expected: [tls12.VERIFY_DATA_SIZE]u8;
-    if (verify_data(value, from_client, transcript_hash,
-        contracts.Buffer{data: ?expected[0],
-        capacity: tls12.VERIFY_DATA_SIZE}) != error.OK) {
-        ret false;
-    }
-    var difference: u8    = 0;
-    var i:          usize = 0;
-    for (i < tls12.VERIFY_DATA_SIZE) {
-        difference  = difference | (expected[i] ^ offered.data[i]);
-        expected[i] = 0;
-        i           = i + 1;
-    }
-    ret difference == 0;
+    ret peer_mac.matches(offered,
+        contracts.SecretBytes{data: ?expected[0], len: tls12.VERIFY_DATA_SIZE});
 }
 
 test tls12_prf__rfc_5246_test_vector_reproduces_the_expected_output {
