@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.21.6] - 2026-12-31
+
 ### Added
 
 - `cert.bundle.from_pem` loads a PEM bundle already in memory, as `load` loads a file (#219).
