@@ -386,9 +386,19 @@ pub fun load(a: *allocator.Allocator, path: str, output: *Loaded) Status {
     var length: usize  = 0;
     val read:   Status = read_file(a, path, ?text, ?length);
     if (read != OK) { ret read; }
-    val input:    contracts.Bytes = contracts.Bytes{data: text, len: length};
+    val status: Status = from_pem(a, contracts.Bytes{data: text, len: length}, output);
+    allocator.deallocate[u8](a, text, length);
+    ret status;
+}
+
+# loads the bundle in `input` as `load` loads the one in a file. nothing
+# borrows `input`, so it may go once this returns
+pub fun from_pem(a: *allocator.Allocator, input: contracts.Bytes, output: *Loaded) Status {
+    if (output == nil) { ret INVALID; }
+    empty(output);
+    if (a == nil) { ret INVALID; }
     var required: Requirements;
-    var status:   Status          = measure(input, ?required);
+    var status:   Status = measure(input, ?required);
     if (status == OK) {
         val der:     res[*u8, allocator.Error]               = allocator.allocate[u8](a, required.der);
         val anchors: res[*cert.Certificate, allocator.Error] =
@@ -417,7 +427,6 @@ pub fun load(a: *allocator.Allocator, path: str, output: *Loaded) Status {
         },
             ?output.bundle);
     }
-    allocator.deallocate[u8](a, text, length);
     if (status != OK && status != NO_ANCHORS) { release(a, output); }
     ret status;
 }
@@ -612,25 +621,42 @@ test cert_bundle__measure_counts_every_block {
     ret 0;
 }
 
-# loads a bundle and checks its counts. a system bundle's blocks are all
-# well-formed and distinct, so the only skip it may have is a certificate
-# whose key this build cannot use. a nonzero blocks also fixes the counts
 #[testing]
-fun loads(path: str, blocks: usize, anchors: usize, unsupported: usize) bool {
-    var a:    allocator.Allocator;
-    val made: err[allocator.Error] = page.make(?a);
-    if (sel made.err) { ret false; }
-    var loaded: Loaded;
-    if (load(?a, path, ?loaded) != OK || !consistent(?loaded.bundle) ||
-        (blocks != 0 && (loaded.bundle.blocks != blocks ||
-        loaded.bundle.store.len != anchors ||
-        loaded.bundle.skipped != unsupported))) { ret false; }
+#[embed("../../test/fixtures/bundles/debian.pem")]
+val DEBIAN: [_]u8;
+
+#[testing]
+#[embed("../../test/fixtures/bundles/alpine.pem")]
+val ALPINE: [_]u8;
+
+#[testing]
+#[embed("../../test/fixtures/bundles/many.pem")]
+val MANY: [_]u8;
+
+# whether a system bundle loaded whole. its blocks are all well-formed and
+# distinct, so the only skip it may have is a certificate whose key this build
+# cannot use
+#[testing]
+fun whole(loaded: *Loaded) bool {
+    if (!consistent(?loaded.bundle)) { ret false; }
     var i: usize = 0;
     for (i < loaded.bundle.skipped) {
         if (loaded.bundle.skips[i].reason != UNSUPPORTED ||
             loaded.bundle.skips[i].detail != contracts.UNSUPPORTED) { ret false; }
         i = i + 1;
     }
+    ret true;
+}
+
+# whether every one of a bundle's `blocks` blocks loads as an anchor
+#[testing]
+fun loads(text: contracts.Bytes, blocks: usize) bool {
+    var a:    allocator.Allocator;
+    val made: err[allocator.Error] = page.make(?a);
+    if (sel made.err) { ret false; }
+    var loaded: Loaded;
+    if (from_pem(?a, text, ?loaded) != OK || !whole(?loaded) ||
+        loaded.bundle.blocks != blocks || loaded.bundle.store.len != blocks) { ret false; }
     release(?a, ?loaded);
     ret loaded.bundle.store.len == 0 && loaded.der == nil;
 }
@@ -638,20 +664,20 @@ fun loads(path: str, blocks: usize, anchors: usize, unsupported: usize) bool {
 test cert_bundle__loads_the_debian_and_alpine_system_bundles {
     # every debian and alpine root loads, alpine's p-521 e-szigno tls root ca
     # 2023 among them
-    if (!loads("test/fixtures/bundles/debian.pem", 150, 150, 0)) { ret 1; }
-    if (!loads("test/fixtures/bundles/alpine.pem", 121, 121, 0)) { ret 2; }
+    if (!loads(contracts.Bytes{data: ?DEBIAN[0], len: $length_of(DEBIAN)}, 150)) { ret 1; }
+    if (!loads(contracts.Bytes{data: ?ALPINE[0], len: $length_of(ALPINE)}, 121)) { ret 2; }
     ret 0;
 }
 
 test cert_bundle__holds_every_anchor_of_a_large_store {
     # a Windows ROOT store holds more than the 256 anchors mach-tls once capped
     # a store at, and both the PEM and the DER paths keep every one
-    if (!loads("test/fixtures/bundles/many.pem", 300, 300, 0)) { ret 1; }
+    if (!loads(contracts.Bytes{data: ?MANY[0], len: $length_of(MANY)}, 300)) { ret 1; }
     var a:    allocator.Allocator;
     val made: err[allocator.Error] = page.make(?a);
     if (sel made.err) { ret 2; }
     var pem_loaded: Loaded;
-    if (load(?a, "test/fixtures/bundles/many.pem", ?pem_loaded) != OK) { ret 3; }
+    if (from_pem(?a, contracts.Bytes{data: ?MANY[0], len: $length_of(MANY)}, ?pem_loaded) != OK) { ret 3; }
     var lengths: [300]usize;
     var total:   usize = 0;
     var i:       usize = 0;
@@ -671,9 +697,14 @@ test cert_bundle__holds_every_anchor_of_a_large_store {
 test cert_bundle__loads_this_system_bundle_where_there_is_one {
     val path:    str                       = "/etc/ssl/certs/ca-certificates.crt";
     val present: res[bool, io_error.Error] = fs.is_file(path::Path);
-    if (sel present.err)       { ret 0; }
-    if (!present.ok)           { ret 0; }
-    if (!loads(path, 0, 0, 0)) { ret 1; }
+    if (sel present.err) { ret 0; }
+    if (!present.ok)     { ret 0; }
+    var a:    allocator.Allocator;
+    val made: err[allocator.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+    var loaded: Loaded;
+    if (load(?a, path, ?loaded) != OK || !whole(?loaded)) { ret 2; }
+    release(?a, ?loaded);
     ret 0;
 }
 
@@ -682,8 +713,8 @@ test cert_bundle__a_path_that_is_not_a_bundle_is_refused {
     val made: err[allocator.Error] = page.make(?a);
     if (sel made.err) { ret 1; }
     var loaded: Loaded;
-    if (load(?a, "test/fixtures/bundles/absent.pem", ?loaded) != MISSING ||
-        load(?a, "test/fixtures/bundles", ?loaded) != UNREADABLE ||
+    if (load(?a, "no such bundle.pem", ?loaded) != MISSING ||
+        load(?a, ".", ?loaded) != UNREADABLE ||
         load(?a, "", ?loaded) != INVALID || load(nil, "x", ?loaded) != INVALID ||
         loaded.der != nil || loaded.skips != nil) { ret 2; }
     ret 0;

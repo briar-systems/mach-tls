@@ -29,7 +29,7 @@ P-384 is verification-only. The package does not load a P-384 private key, selec
 
 Every block becomes an anchor or a `Skip` naming its index, byte range, reason and the underlying error. The reasons are `MALFORMED_PEM` (framing or base64 the PEM codec refuses, or a block that never closes), `NOT_A_CERTIFICATE`, `MALFORMED_CERTIFICATE` (the X.509 parser refuses it), `UNSUPPORTED` (a key or form this build cannot represent), and `DUPLICATE`. Anchors are parsed with `parse_trust_anchor`. A bundle with no usable anchor returns `NO_ANCHORS` with its skips. A bundle over `MAX_BYTES` (1 MiB), `MAX_BLOCKS` (1,024 blocks), or `MAX_ANCHORS` (the client's `MAX_TRUST_ANCHORS`) is refused whole with `TOO_LARGE`, never truncated.
 
-`from_der` loads DER certificates laid end to end, as a system store hands them out, under the same rules: each becomes an anchor or a `Skip` whose offset and length are its bytes, and the anchors are copied, so the input may go once it returns.
+`from_pem` loads a bundle already in memory the same way, and the input may go once it returns. `from_der` loads DER certificates laid end to end, as a system store hands them out, under the same rules: each becomes an anchor or a `Skip` whose offset and length are its bytes, and the anchors are copied, so the input may go once it returns.
 
 ## The host's trust anchors
 

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `cert.bundle.from_pem` loads a PEM bundle already in memory, as `load` loads a file (#219).
+
+### Fixed
+
+- The bundle tests embed their fixtures, so `mach test . --include-deps` passes in a project that depends on mach-tls (#219).
+
 ## [0.21.5] - 2026-12-28
 
 ### Fixed
